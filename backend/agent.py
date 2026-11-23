@@ -7,9 +7,10 @@ AI Reasoning Layer (Agent)
 Purpose
 -------
 This module implements the conversational assistant that talks
-to the technician. It is powered by a chat model deployed in SAP
-AI Core (gpt-4.1 by default), reached through the Generative AI
-Hub proxy, and uses function/tool calling to:
+to the technician. It is powered by a chat model served through
+the Hugging Face Inference API (HF_CHAT_MODEL, an OpenAI-compatible
+router with tool/function-calling support), and uses function/tool
+calling to:
 
     • Ask contextual follow-up questions until a maintenance
       finding is complete (aircraft, component, finding,
@@ -56,8 +57,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from backend.config import (
-    AICORE_CHAT_MODEL,
-    AICORE_CHAT_DEPLOYMENT_ID,
+    HF_TOKEN,
+    HF_CHAT_MODEL,
     TOP_K_RESULTS,
     MIN_RELEVANCE_SCORE,
     LOG_LEVEL,
@@ -335,42 +336,53 @@ TOOLS = [
 
 
 # ==========================================================
-# Chat completion through the AI Core proxy
+# Chat completion through the Hugging Face Inference API
+# --------------------------------------------------------
+# huggingface_hub.InferenceClient.chat_completion() is built to be a
+# drop-in for the OpenAI chat-completions shape - same request kwargs
+# (messages, tools, tool_choice, stream), same response shape
+# (choices[0].message.tool_calls, streamed choices[0].delta.content).
+# That is what lets everything below this point - the tool-calling
+# loop, the streaming accumulation - stay provider-agnostic.
 # ==========================================================
 
+_client = None
+
+
+def _get_client():
+    """Shared Hugging Face InferenceClient, built once per process."""
+    global _client
+    if _client is None:
+        from huggingface_hub import InferenceClient
+
+        _client = InferenceClient(token=HF_TOKEN or None)
+    return _client
+
+
 def _chat_completion(messages: list[dict], tools: Optional[list] = None, temperature: float = 0.2):
-    from gen_ai_hub.proxy.native.openai import chat
-
-    kwargs: dict = {"messages": messages, "temperature": temperature}
-
-    if AICORE_CHAT_DEPLOYMENT_ID:
-        kwargs["deployment_id"] = AICORE_CHAT_DEPLOYMENT_ID
-    else:
-        kwargs["model_name"] = AICORE_CHAT_MODEL
+    kwargs: dict = {"model": HF_CHAT_MODEL, "messages": messages, "temperature": temperature}
 
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
 
-    return chat.completions.create(**kwargs)
+    return _get_client().chat_completion(**kwargs)
 
 
 def _chat_completion_stream(messages: list[dict], tools: Optional[list] = None, temperature: float = 0.2):
     """Same call as _chat_completion, but returns a token-by-token stream."""
-    from gen_ai_hub.proxy.native.openai import chat
-
-    kwargs: dict = {"messages": messages, "temperature": temperature, "stream": True}
-
-    if AICORE_CHAT_DEPLOYMENT_ID:
-        kwargs["deployment_id"] = AICORE_CHAT_DEPLOYMENT_ID
-    else:
-        kwargs["model_name"] = AICORE_CHAT_MODEL
+    kwargs: dict = {
+        "model": HF_CHAT_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": True,
+    }
 
     if tools:
         kwargs["tools"] = tools
         kwargs["tool_choice"] = "auto"
 
-    return chat.completions.create(**kwargs)
+    return _get_client().chat_completion(**kwargs)
 
 
 # ==========================================================
@@ -772,12 +784,17 @@ class MaintenanceAgent:
     # Tool execution
     # ------------------------------------------------------
 
-    def _execute_tool(self, name: str, raw_arguments: str) -> dict[str, Any]:
-        try:
-            arguments = json.loads(raw_arguments) if raw_arguments else {}
-        except json.JSONDecodeError:
-            logger.warning("Could not parse tool arguments for %s: %r", name, raw_arguments)
-            arguments = {}
+    def _execute_tool(self, name: str, raw_arguments) -> dict[str, Any]:
+        if isinstance(raw_arguments, dict):
+            # Some providers behind the HF router return already-parsed
+            # tool-call arguments rather than a JSON string.
+            arguments = raw_arguments
+        else:
+            try:
+                arguments = json.loads(raw_arguments) if raw_arguments else {}
+            except json.JSONDecodeError:
+                logger.warning("Could not parse tool arguments for %s: %r", name, raw_arguments)
+                arguments = {}
 
         logger.info("Executing tool '%s' with args: %s", name, arguments)
 

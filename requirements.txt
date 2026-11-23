@@ -7,8 +7,9 @@
 # (drop --break-system-packages if you're using a virtualenv,
 #  which is recommended: python -m venv .venv && source .venv/bin/activate)
 #
-# Every model except text-to-speech now comes from SAP BTP.
-# There is no Azure OpenAI dependency any more.
+# Every model except text-to-speech now comes from the Hugging
+# Face Inference API. There is no SAP AI Core or Azure OpenAI
+# dependency any more.
 # ==============================================================
 
 # --- Web framework (backend/app.py) --------------------------
@@ -27,12 +28,14 @@ python-dotenv==1.0.1
 # --- SAP HANA Cloud client (backend/database.py) ---------------
 hdbcli==2.23.27
 
-# --- SAP AI Core / Generative AI Hub --------------------------
+# --- Hugging Face Inference API --------------------------------
 # Powers embeddings (backend/embeddings.py), chat (backend/agent.py)
-# and speech-to-text (backend/speech_to_text.py). The [all] extra
-# pulls in the OpenAI and Google GenAI client bindings, both of
-# which this project uses.
-generative-ai-hub-sdk[all]>=4.0.0
+# and speech-to-text (backend/speech_to_text.py), all through
+# huggingface_hub.InferenceClient.
+huggingface_hub>=0.26.0
+# feature_extraction() (used for embeddings) returns an np.ndarray -
+# huggingface_hub does not declare numpy as a hard dependency itself.
+numpy>=1.26.0
 
 # --- Local text-to-speech (backend/text_to_speech.py) ---------
 # Piper runs on CPU with no network call. onnxruntime is its

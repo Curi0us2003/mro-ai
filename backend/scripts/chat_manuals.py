@@ -31,8 +31,8 @@ import sys
 import textwrap
 
 from backend.config import (
-    AICORE_CHAT_MODEL,
-    AICORE_CHAT_DEPLOYMENT_ID,
+    HF_TOKEN,
+    HF_CHAT_MODEL,
     TOP_K_RESULTS,
     MIN_RELEVANCE_SCORE,
 )
@@ -51,15 +51,12 @@ Rules:
 
 
 def chat_completion(messages: list[dict]) -> str:
-    from gen_ai_hub.proxy.native.openai import chat
+    from huggingface_hub import InferenceClient
 
-    kwargs: dict = {"messages": messages, "temperature": 0.1}
-    if AICORE_CHAT_DEPLOYMENT_ID:
-        kwargs["deployment_id"] = AICORE_CHAT_DEPLOYMENT_ID
-    else:
-        kwargs["model_name"] = AICORE_CHAT_MODEL
-
-    response = chat.completions.create(**kwargs)
+    client = InferenceClient(token=HF_TOKEN or None)
+    response = client.chat_completion(
+        model=HF_CHAT_MODEL, messages=messages, temperature=0.1
+    )
     return response.choices[0].message.content or ""
 
 

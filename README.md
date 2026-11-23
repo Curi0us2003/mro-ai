@@ -4,7 +4,7 @@
 >
 > AI Maintenance Voice Assistant is an intelligent, voice-first maintenance assistant that enables aircraft technicians to perform inspections naturally through conversation while automatically generating structured maintenance records, answering technical questions from maintenance manuals, and creating professional maintenance reports.
 >
-> The solution runs on **SAP HANA Cloud** and **SAP AI Core / Generative AI Hub**, providing an enterprise-ready AI assistant for modern aircraft maintenance operations.
+> The solution runs on **SAP HANA Cloud** for storage and the **Hugging Face Inference API** for every model it calls, providing an enterprise-ready AI assistant for modern aircraft maintenance operations built entirely on open models.
 
 ---
 
@@ -159,7 +159,7 @@ Every conversation turn is persisted to SAP HANA Cloud, linked to its maintenanc
         │                 │                │                 │
  backend/agent.py  backend/assistant  backend/speech_  backend/text_to_
  MaintenanceAgent      .py             to_text.py       speech.py
- (writes records)  SupervisorAssistant (Gemini STT)   (Piper TTS, local)
+ (writes records)  SupervisorAssistant (Whisper STT)  (Piper TTS, local)
         │           (read-only chat)
         │                 │
         ├── backend/embeddings.py ──┐
@@ -167,11 +167,11 @@ Every conversation turn is persisted to SAP HANA Cloud, linked to its maintenanc
         └── backend/database.py ────┼── SAP HANA Cloud
                     │                │   (users, manuals,
                     │                │    manual_chunks + vectors,
-        SAP AI Core / Generative ────┘    maintenance_records,
-        AI Hub                            conversations, record_photos)
-        (gpt-4.1 chat,
-         text-embedding-3-large,
-         gemini-2.5-flash STT)
+        Hugging Face Inference ──────┘    maintenance_records,
+        API                               conversations, record_photos)
+        (HF_CHAT_MODEL,
+         HF_EMBEDDING_MODEL,
+         HF_STT_MODEL / Whisper)
 
  backend/photo_service.py  validates + downscales uploaded damage photos
  backend/pdf_service.py    (ReportLab) renders records as PDF reports
@@ -188,7 +188,7 @@ There are two, and the split between them is deliberate: **one writes, one canno
 
 ## `MaintenanceAgent` — [`backend/agent.py`](backend/agent.py)
 
-The technician's assistant. One instance per active inspection session, kept in an in-memory dict keyed by `session_id`. It drives a tool-calling loop against a chat model deployed in SAP AI Core (`gpt-4.1` by default) with four tools:
+The technician's assistant. One instance per active inspection session, kept in an in-memory dict keyed by `session_id`. It drives a tool-calling loop against a chat model served through the Hugging Face Inference API (`HF_CHAT_MODEL`, `meta-llama/Llama-3.3-70B-Instruct` by default) with four tools:
 
 | Tool | Purpose |
 |------|---------|
@@ -251,7 +251,7 @@ Completing a finding is **not** a lock. A photo can still be attached and a supe
 - Python
 - Flask
 - SAP HANA Cloud (`hdbcli`)
-- SAP AI Core / Generative AI Hub (`generative-ai-hub-sdk`)
+- Hugging Face Inference API (`huggingface_hub`)
 - Piper (local text-to-speech)
 - pdfplumber (manual text extraction)
 - ReportLab (PDF report generation)
@@ -266,11 +266,11 @@ Completing a finding is **not** a lock. A photo can still be attached and a supe
 
 - SAP HANA Cloud, including its native vector engine (`COSINE_SIMILARITY` / `REAL_VECTOR`) for manual semantic search
 
-## AI & Voice (all via SAP AI Core / Generative AI Hub, except TTS)
+## AI & Voice (all via the Hugging Face Inference API, except TTS)
 
-- Chat: `gpt-4.1`
-- Embeddings: `text-embedding-3-large` (truncated to `EMBEDDING_DIM`)
-- Speech-to-text: `gemini-2.5-flash` (multimodal - there is no Whisper deployment in the hub)
+- Chat: `HF_CHAT_MODEL` (`meta-llama/Llama-3.3-70B-Instruct` by default, tool/function calling via HF's OpenAI-compatible router)
+- Embeddings: `HF_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5` by default, 768 dimensions)
+- Speech-to-text: `HF_STT_MODEL` (`openai/whisper-large-v3` by default)
 - Text-to-speech: Piper, running locally with no network call
 
 ---
@@ -287,8 +287,8 @@ mro-ai/
 │   ├── auth.py                   Login, sessions, password hashing, role decorators
 │   ├── config.py                 Loads .env - the only os.getenv() call site
 │   ├── database.py               All SAP HANA Cloud access (CRUD + semantic search)
-│   ├── embeddings.py             Text -> vector, via SAP AI Core
-│   ├── speech_to_text.py         Audio -> text, via Gemini (SAP AI Core)
+│   ├── embeddings.py             Text -> vector, via the Hugging Face Inference API
+│   ├── speech_to_text.py         Audio -> text, via Whisper (Hugging Face Inference API)
 │   ├── text_to_speech.py         Text -> speech, via local Piper
 │   ├── photo_service.py          Validate, downscale and re-encode damage photos
 │   ├── pdf_service.py            Maintenance record -> PDF report (ReportLab)
@@ -347,7 +347,7 @@ Technician signs in
               🎤 Voice recording (browser MediaRecorder)
                              │
                              ▼
-              Speech-to-Text (Gemini, via SAP AI Core)
+              Speech-to-Text (Whisper, via Hugging Face)
                              │
                              ▼
               MaintenanceAgent.send_stream()
@@ -482,12 +482,12 @@ Copy [`.env.example`](.env.example) to `.env` in the project root and fill in re
 cp .env.example .env
 ```
 
-`.env` is loaded once, in `backend/config.py`, which also fails fast at startup if any required variable (`HANA_*`, `SECRET_KEY`, `AICORE_*`) is missing. See `.env.example` for the full list with explanations, grouped as:
+`.env` is loaded once, in `backend/config.py`, which also fails fast at startup if any required variable (`HANA_*`, `SECRET_KEY`, `HF_TOKEN`) is missing. See `.env.example` for the full list with explanations, grouped as:
 
 - Application (`SECRET_KEY`, `DEBUG`, `PORT`, session settings, `HTTPS_ADHOC`, `WARMUP_ON_STARTUP`)
 - SAP HANA Cloud connection (`HANA_*`, including `HANA_POOL_SIZE`)
-- SAP AI Core / Generative AI Hub credentials (`AICORE_*`)
-- Model selection (chat, embeddings, speech-to-text)
+- Hugging Face Inference API (`HF_TOKEN`)
+- Model selection (`HF_CHAT_MODEL`, `HF_EMBEDDING_MODEL`, `HF_STT_MODEL`)
 - Embedding dimension/batching (`EMBEDDING_DIM`, `EMBEDDING_BATCH_SIZE`, `MIN_RELEVANCE_SCORE`)
 - Piper text-to-speech settings (`PIPER_*`)
 - Damage photos (`PHOTO_MAX_UPLOAD_BYTES`, `PHOTO_MAX_DIMENSION`, `PHOTO_JPEG_QUALITY`, `PHOTO_MAX_PER_RECORD`)
@@ -496,6 +496,17 @@ cp .env.example .env
 The photo and Azure groups are optional: without the Azure settings, "Post to SAP" returns a clear *not configured* error instead of failing obscurely, and everything else works unchanged.
 
 > **Important:** Never commit your `.env` file. It's already covered by `.gitignore`.
+
+## 🔁 Hugging Face migration note
+
+This app used to get chat, embeddings and speech-to-text from SAP AI Core / Generative AI Hub (`AICORE_*`); it now gets all three from the Hugging Face Inference API (`HF_*`). Chat and speech-to-text are a drop-in swap - same tool-calling and streaming behavior either way. **Embeddings are not**: the default `HF_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5`) produces 768-dimensional vectors instead of the old `text-embedding-3-large`'s 1536, and `MANUAL_CHUNKS.EMBEDDING` is a `REAL_VECTOR` column whose width is fixed at creation.
+
+If you already have manuals ingested against the old 1536-wide column, semantic search will keep returning stale results (or inserts will start failing) until you:
+
+1. Drop and recreate `MANUAL_CHUNKS` with `EMBEDDING REAL_VECTOR(768)` (via a privileged HANA connection - this app's runtime user can't run DDL).
+2. Re-ingest everything: `python -m backend.scripts.ingest_manuals --force`.
+
+`python -m backend.embeddings` prints the model's actual output width if you want to confirm it before touching the schema, and `init_db()` logs a warning at startup if `EMBEDDING_DIM` and the column width disagree.
 
 ---
 
@@ -514,14 +525,16 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Set up your environment file (see above), then create at least one account:
+Set up your environment file (see above) - at minimum `HANA_*`, `SECRET_KEY` and `HF_TOKEN` - then create at least one account:
 
 ```bash
 python -m backend.scripts.manage_users add \
     --username jsmith --role technician --full-name "J. Smith"
 ```
 
-The database schema (`USERS`, `MANUALS`, `MANUAL_CHUNKS`, `MAINTENANCE_RECORDS`, `CONVERSATIONS`) is assumed to already exist in your HANA schema - this app's runtime user only has DML rights and cannot create tables. If you're pointing at a fresh schema, create those tables first via a privileged connection (e.g. SAP HANA Database Explorer). The app verifies they are present at startup and gives an actionable error if not.
+Get an `HF_TOKEN` from [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (read access is enough) - it's the one credential every chat, embedding and speech-to-text call in this app needs.
+
+The database schema (`USERS`, `MANUALS`, `MANUAL_CHUNKS`, `MAINTENANCE_RECORDS`, `CONVERSATIONS`) is assumed to already exist in your HANA schema - this app's runtime user only has DML rights and cannot create tables. If you're pointing at a fresh schema, create those tables first via a privileged connection (e.g. SAP HANA Database Explorer), sizing `MANUAL_CHUNKS.EMBEDDING` as `REAL_VECTOR(768)` to match the default `HF_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5`) - see `EMBEDDING_DIM` in `.env.example` if you swap in a different embedding model. The app verifies the tables are present at startup and gives an actionable error if not.
 
 Damage photos need one more table, `RECORD_PHOTOS`, and it is optional. Run [`schema_record_photos.sql`](schema_record_photos.sql) through the same privileged connection to enable them. Until that table exists the photo feature hides itself in the UI rather than erroring, so you can skip it now and add it later — `/api/records/filters` reports whether it is available.
 
@@ -736,6 +749,6 @@ Built with:
 - Python
 - Flask
 - SAP HANA Cloud
-- SAP AI Core / Generative AI Hub
+- Hugging Face Inference API
 - Piper
 - ReportLab

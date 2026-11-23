@@ -14,10 +14,10 @@ nothing else in the project talks to a model provider directly.
 
 Provider
 --------
-SAP AI Core / Generative AI Hub, via generative-ai-hub-sdk.
-The model is text-embedding-3-large by default, truncated to
-EMBEDDING_DIM dimensions so the vectors fit the REAL_VECTOR
-column declared in schema.sql.
+Hugging Face Inference API, via huggingface_hub.InferenceClient.
+The model is HF_EMBEDDING_MODEL (BAAI/bge-base-en-v1.5 by
+default, 768 dimensions), reached through the `feature-extraction`
+task.
 
 IMPORTANT
 ---------
@@ -25,7 +25,7 @@ No os.getenv() here - everything comes from backend.config.
 
 Install
 -------
-    pip install "generative-ai-hub-sdk[all]"
+    pip install huggingface_hub
 ==============================================================
 """
 
@@ -36,8 +36,8 @@ import time
 from typing import Iterable, Sequence
 
 from backend.config import (
-    AICORE_EMBEDDING_MODEL,
-    AICORE_EMBEDDING_DEPLOYMENT_ID,
+    HF_TOKEN,
+    HF_EMBEDDING_MODEL,
     EMBEDDING_DIM,
     EMBEDDING_BATCH_SIZE,
     LOG_LEVEL,
@@ -55,34 +55,56 @@ class EmbeddingError(RuntimeError):
 
 
 # ==========================================================
+# Provider client
+# ==========================================================
+
+_client = None
+
+
+def _get_client():
+    """Lazily build the shared InferenceClient - one per process."""
+    global _client
+    if _client is None:
+        from huggingface_hub import InferenceClient
+
+        _client = InferenceClient(token=HF_TOKEN or None)
+    return _client
+
+
+def _pool(vector) -> list[float]:
+    """
+    Reduce one model output to a single embedding vector.
+
+    huggingface_hub's feature_extraction() returns an np.ndarray. A
+    sentence-transformers model (the default) already returns one
+    pooled vector per input - shape (dim,). A plain encoder without a
+    pooling head instead returns one vector per token - shape
+    (tokens, dim) - so that case is mean-pooled over the token axis
+    into the same shape everything downstream expects.
+    """
+    import numpy as np
+
+    arr = np.asarray(vector, dtype=float)
+    if arr.ndim == 1:
+        return arr.tolist()
+    if arr.ndim == 2:
+        return arr.mean(axis=0).tolist()
+    raise EmbeddingError(f"Unexpected embedding shape from provider: {arr.shape}")
+
+
+# ==========================================================
 # Provider call
 # ==========================================================
 
 def _embed_batch(texts: Sequence[str]) -> list[list[float]]:
-    """One request, many texts. Returns vectors in input order."""
-    from gen_ai_hub.proxy.native.openai import embeddings
-
-    kwargs: dict = {"input": list(texts)}
-
-    if AICORE_EMBEDDING_DEPLOYMENT_ID:
-        kwargs["deployment_id"] = AICORE_EMBEDDING_DEPLOYMENT_ID
-    else:
-        kwargs["model_name"] = AICORE_EMBEDDING_MODEL
-
-    # Matryoshka truncation - only the -3-* OpenAI models support it.
-    if EMBEDDING_DIM and "-3-" in AICORE_EMBEDDING_MODEL:
-        kwargs["dimensions"] = EMBEDDING_DIM
-
-    try:
-        response = embeddings.create(**kwargs)
-    except TypeError:
-        # Older SDK builds reject the `dimensions` kwarg outright.
-        kwargs.pop("dimensions", None)
-        response = embeddings.create(**kwargs)
-
-    # response.data is ordered by `index`, but do not rely on it.
-    ordered = sorted(response.data, key=lambda d: d.index)
-    return [list(item.embedding) for item in ordered]
+    """One request per text (the Inference API's feature-extraction
+    endpoint takes a single string), returned in input order."""
+    client = _get_client()
+    vectors: list[list[float]] = []
+    for text in texts:
+        result = client.feature_extraction(text, model=HF_EMBEDDING_MODEL)
+        vectors.append(_pool(result))
+    return vectors
 
 
 def _embed_batch_with_retry(texts: Sequence[str]) -> list[list[float]]:
@@ -152,6 +174,6 @@ def get_embedding_dimension() -> int:
 
 if __name__ == "__main__":
     logging.basicConfig(level=LOG_LEVEL)
-    print(f"Model     : {AICORE_EMBEDDING_MODEL}")
+    print(f"Model     : {HF_EMBEDDING_MODEL}")
     print(f"Configured: {EMBEDDING_DIM}")
     print(f"Actual    : {get_embedding_dimension()}")

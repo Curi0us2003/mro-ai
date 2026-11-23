@@ -14,7 +14,7 @@ Responsibilities
 • Define project directories
 • Create required folders if they don't exist
 • Store SAP HANA Cloud configuration
-• Store SAP AI Core / Generative AI Hub configuration
+• Store Hugging Face Inference API configuration
 • Store Piper text-to-speech configuration
 • Store application constants
 
@@ -30,15 +30,18 @@ Example:
 
 Model hosting
 -------------
-Every model now comes from SAP BTP:
+Every model now comes from Hugging Face, through its hosted
+Inference API (https://huggingface.co/docs/api-inference):
 
-    embeddings      text-embedding-3-large   (AI Core / Gen AI Hub)
-    chat            gpt-4.1                  (AI Core / Gen AI Hub)
-    speech-to-text  gemini-2.5-flash         (AI Core / Gen AI Hub)
+    chat            HF_CHAT_MODEL        (OpenAI-compatible router,
+                                           tool/function calling)
+    embeddings      HF_EMBEDDING_MODEL   (feature-extraction)
+    speech-to-text  HF_STT_MODEL         (automatic-speech-recognition,
+                                           Whisper by default)
 
-Text-to-speech runs locally with Piper, because the generative
-AI hub does not offer a text-to-speech model. Nothing in this
-application talks to Azure OpenAI any more.
+Text-to-speech runs locally with Piper, because Hugging Face's
+Inference API is not used for speech synthesis here. Nothing in
+this application talks to SAP AI Core or Azure OpenAI.
 ==============================================================
 """
 
@@ -213,78 +216,46 @@ HANA_HDI_USER = os.getenv("HANA_HDI_USER", "")
 HANA_HDI_PASSWORD = os.getenv("HANA_HDI_PASSWORD", "")
 
 # ==========================================================
-# SAP AI Core / Generative AI Hub
+# Hugging Face Inference API
 # ==========================================================
-# From the service key of your "aicore" service instance:
-#     clientid                       -> AICORE_CLIENT_ID
-#     clientsecret                   -> AICORE_CLIENT_SECRET
-#     url                            -> AICORE_AUTH_URL
-#     serviceurls.AI_API_URL + "/v2" -> AICORE_BASE_URL
+# A single access token drives all three model calls below. Create
+# one (read access is enough) at:
+#     https://huggingface.co/settings/tokens
+#
+# Chat goes through HF's OpenAI-compatible router, which proxies to
+# whichever inference provider actually serves the chosen model with
+# tool/function calling support - so the request/response shape the
+# rest of this codebase relies on (response.choices[0].message.tool_calls,
+# streamed .delta.content, etc.) is unchanged from before.
 
-AICORE_CLIENT_ID = os.getenv("AICORE_CLIENT_ID", "")
-
-AICORE_CLIENT_SECRET = os.getenv("AICORE_CLIENT_SECRET", "")
-
-AICORE_AUTH_URL = os.getenv("AICORE_AUTH_URL", "")
-
-AICORE_BASE_URL = os.getenv("AICORE_BASE_URL", "")
-
-AICORE_RESOURCE_GROUP = os.getenv("AICORE_RESOURCE_GROUP", "default")
-
-# generative-ai-hub-sdk reads its credentials from the process
-# environment when it creates a proxy client. This module is the
-# only place in the project allowed to write environment variables,
-# for the same reason it is the only place allowed to read them.
-
-for _key, _value in (
-    ("AICORE_CLIENT_ID", AICORE_CLIENT_ID),
-    ("AICORE_CLIENT_SECRET", AICORE_CLIENT_SECRET),
-    ("AICORE_AUTH_URL", AICORE_AUTH_URL),
-    ("AICORE_BASE_URL", AICORE_BASE_URL),
-    ("AICORE_RESOURCE_GROUP", AICORE_RESOURCE_GROUP),
-):
-    if _value:
-        os.environ[_key] = _value
+HF_TOKEN = os.getenv("HF_TOKEN", "")
 
 # ----------------------------------------------------------
-# Models deployed in the generative AI hub
+# Models
 # ----------------------------------------------------------
-# Each must exist as a RUNNING deployment in AI Core. Being
-# listed in the model catalogue is not enough.
+# Any model id from https://huggingface.co/models that a provider
+# behind the HF router serves. Being listed on the Hub is not
+# enough - the model must actually be live with an inference
+# provider; the Hub's "Inference Providers" widget on a model page
+# shows which ones serve it.
 
-AICORE_CHAT_MODEL = os.getenv("AICORE_CHAT_MODEL", "gpt-4.1")
+HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "meta-llama/Llama-3.3-70B-Instruct")
 
-AICORE_EMBEDDING_MODEL = os.getenv(
-    "AICORE_EMBEDDING_MODEL",
-    "text-embedding-3-large",
-)
+HF_EMBEDDING_MODEL = os.getenv("HF_EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
 
-# Gemini is the only speech-capable family in the hub. This must
-# match a RUNNING deployment's model name exactly - unlike the openai
-# proxy used for chat/embeddings, the google_vertexai proxy used here
-# does not resolve looser aliases.
-AICORE_STT_MODEL = os.getenv("AICORE_STT_MODEL", "gemini-3.5-flash")
-
-# Optional: target a deployment directly by its 16-character ID
-# (shown as the deployment title in AI Launchpad) instead of
-# letting the SDK resolve the model by name.
-
-AICORE_CHAT_DEPLOYMENT_ID = os.getenv("AICORE_CHAT_DEPLOYMENT_ID", "")
-
-AICORE_EMBEDDING_DEPLOYMENT_ID = os.getenv("AICORE_EMBEDDING_DEPLOYMENT_ID", "")
-
-AICORE_STT_DEPLOYMENT_ID = os.getenv("AICORE_STT_DEPLOYMENT_ID", "")
+HF_STT_MODEL = os.getenv("HF_STT_MODEL", "openai/whisper-large-v3")
 
 # ----------------------------------------------------------
 # Embedding vector width
 # ----------------------------------------------------------
-# text-embedding-3-large natively returns 3072 dimensions but
-# supports truncation, so 1536 halves storage at almost no
-# retrieval-quality cost. This value MUST match the width of
-# MANUAL_CHUNKS.EMBEDDING in schema.sql - REAL_VECTOR width
-# cannot be altered after the table is created.
+# BAAI/bge-base-en-v1.5 (the default HF_EMBEDDING_MODEL) produces
+# 768-dimensional vectors. This value MUST match the width of
+# MANUAL_CHUNKS.EMBEDDING in HANA - REAL_VECTOR width cannot be
+# altered after the table is created, so changing either HF_EMBEDDING_MODEL
+# or EMBEDDING_DIM means dropping/recreating MANUAL_CHUNKS at the new
+# width and re-running `python -m backend.scripts.ingest_manuals --force`.
 
-EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "1536"))
+EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "768"))
 
 # How many chunks to send per embedding request during ingestion.
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
@@ -425,10 +396,7 @@ REQUIRED_ENV_VARS = {
     "HANA_PASSWORD": HANA_PASSWORD,
     "HANA_SCHEMA": HANA_SCHEMA,
     "SECRET_KEY": SECRET_KEY,
-    "AICORE_CLIENT_ID": AICORE_CLIENT_ID,
-    "AICORE_CLIENT_SECRET": AICORE_CLIENT_SECRET,
-    "AICORE_AUTH_URL": AICORE_AUTH_URL,
-    "AICORE_BASE_URL": AICORE_BASE_URL,
+    "HF_TOKEN": HF_TOKEN,
 }
 
 missing = [

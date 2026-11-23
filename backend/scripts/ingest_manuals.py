@@ -8,9 +8,9 @@ Purpose
 -------
 Read every PDF aircraft manual in the `manuals/` folder, split
 it into overlapping text chunks, generate embeddings for each
-chunk using the text-embedding model deployed in SAP AI Core,
-and store everything in SAP HANA Cloud so the agent can retrieve
-relevant passages via semantic search
+chunk using the embedding model served through the Hugging Face
+Inference API, and store everything in SAP HANA Cloud so the
+agent can retrieve relevant passages via semantic search
 (backend.database.semantic_search).
 
 Usage
@@ -58,7 +58,7 @@ from backend.config import (
     MANUALS_FOLDER,
     CHUNK_SIZE,
     CHUNK_OVERLAP,
-    AICORE_EMBEDDING_MODEL,
+    HF_EMBEDDING_MODEL,
     EMBEDDING_DIM,
     LOG_LEVEL,
 )
@@ -231,7 +231,7 @@ def ingest_manual_file(path: Path, force: bool = False, dry_run: bool = False) -
         file_hash=digest,
         page_count=page_count,
         chunk_count=len(chunks),
-        embed_model=AICORE_EMBEDDING_MODEL,
+        embed_model=HF_EMBEDDING_MODEL,
     )
     insert_chunks_bulk(manual_id, path.name, chunks, embeddings)
 
@@ -269,7 +269,7 @@ def ingest_all(
 
         actual_dim = get_embedding_dimension()
         logger.info(
-            "Embedding model %s producing %d dimensions", AICORE_EMBEDDING_MODEL, actual_dim
+            "Embedding model %s producing %d dimensions", HF_EMBEDDING_MODEL, actual_dim
         )
         if actual_dim != EMBEDDING_DIM:
             sys.exit(

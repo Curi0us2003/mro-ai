@@ -406,12 +406,15 @@ class SupervisorAssistant:
         if cut < len(self.messages):
             del self.messages[self._preamble_length:cut]
 
-    def _execute_tool(self, name: str, raw_arguments: str) -> dict[str, Any]:
-        try:
-            arguments = json.loads(raw_arguments) if raw_arguments else {}
-        except json.JSONDecodeError:
-            logger.warning("Unparseable tool arguments for %s: %r", name, raw_arguments)
-            arguments = {}
+    def _execute_tool(self, name: str, raw_arguments) -> dict[str, Any]:
+        if isinstance(raw_arguments, dict):
+            arguments = raw_arguments
+        else:
+            try:
+                arguments = json.loads(raw_arguments) if raw_arguments else {}
+            except json.JSONDecodeError:
+                logger.warning("Unparseable tool arguments for %s: %r", name, raw_arguments)
+                arguments = {}
 
         logger.info("Supervisor assistant tool '%s' args=%s", name, arguments)
 

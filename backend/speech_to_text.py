@@ -11,28 +11,23 @@ be handed to backend.agent.MaintenanceAgent for understanding.
 
 Provider
 --------
-Gemini, served through SAP AI Core / Generative AI Hub. Gemini
-is the only speech-capable model family in the hub - there is no
-Whisper deployment available there - so transcription is done by
-a multimodal model taking the audio as inline data.
+Whisper, served through the Hugging Face Inference API
+(huggingface_hub.InferenceClient.automatic_speech_recognition).
+HF_STT_MODEL defaults to openai/whisper-large-v3.
 
-The installed generative-ai-hub-sdk build exposes Gemini only
-through its `google_vertexai` native client (a drop-in for
-`vertexai.generative_models.GenerativeModel`) - it has no
-`google_genai` client at all, so that's the API used below.
-
-Because we lose Whisper's `prompt` parameter (which biased the
-decoder toward supplied vocabulary), the domain priming happens
-in the system instruction instead: we tell the model it is
-transcribing aviation maintenance speech and show it the shape of
-the identifiers it should expect. That recovers most of the
-accuracy on strings like "MS21042L3" or "ATA 32-41", which is
-exactly where generic ASR falls over.
+Unlike the old Gemini-based transcription, the ASR endpoint here
+takes no free-text system instruction - there is no way to prime
+it with the domain vocabulary below. TRANSCRIPTION_VOCABULARY is
+kept purely as documentation of what accurate transcripts need to
+preserve (useful if you swap in a model/endpoint that does accept
+a prompt); the only priming actually applied is the light
+post-processing in _transcribe_bytes() that strips a stray
+preamble or quoting Whisper occasionally adds.
 
 Responsibilities
 ----------------
 • Validate incoming audio (format, duration where determinable)
-• Transcribe audio files/bytes via the deployed Gemini model
+• Transcribe audio files/bytes via the Hugging Face Inference API
 • Persist uploaded recordings under UPLOADS_FOLDER
 
 IMPORTANT
@@ -53,16 +48,15 @@ from __future__ import annotations
 
 import logging
 import mimetypes
-import threading
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Optional, Union
 
 from backend.config import (
-    AICORE_STT_MODEL,
-    AICORE_STT_DEPLOYMENT_ID,
+    HF_TOKEN,
+    HF_STT_MODEL,
     UPLOADS_FOLDER,
     SUPPORTED_AUDIO_FORMATS,
     MAX_RECORDING_DURATION,
@@ -86,17 +80,12 @@ class TranscriptionError(RuntimeError):
 
 
 # ==========================================================
-# Domain priming
+# Domain vocabulary (documentation only - see module docstring)
 # ==========================================================
 
-TRANSCRIPTION_INSTRUCTION = """\
-You are transcribing speech recorded by an aircraft maintenance technician,
-often in a noisy hangar.
-
-Transcribe exactly what was said. Output ONLY the transcript - no preamble,
-no commentary, no speaker labels, no timestamps, no quotation marks.
-
-Expect and preserve this vocabulary precisely:
+TRANSCRIPTION_VOCABULARY = """\
+Aircraft maintenance speech, often recorded in a noisy hangar, typically
+contains:
 - Aircraft registrations: two to three letters, hyphen, letters, e.g. VT-ABC, N737QA
 - ATA chapter references spoken as digits, e.g. "ATA 32-41", "chapter 27 dash 51"
 - Part numbers mixing letters and digits with no spaces, e.g. MS21042L3, NAS1149F0332P
@@ -105,10 +94,6 @@ Expect and preserve this vocabulary precisely:
   pylon, empennage, aileron, elevator, rudder, slat, flap, strut, bogie
 - Defect terms: corrosion, delamination, fretting, chafing, crazing, spalling,
   scoring, pitting, exfoliation, hydraulic seepage, fuel weep
-
-Write alphanumeric part numbers with no internal spaces. Write registrations
-with a hyphen. Keep numbers as digits. If a passage is genuinely inaudible,
-write [inaudible] rather than guessing.
 """
 
 
@@ -159,7 +144,7 @@ def validate_recording_duration(path: Path) -> None:
 
 
 def guess_mime_type(file_name: str) -> str:
-    """Map an audio file name to the MIME type Gemini expects."""
+    """Map an audio file name to a MIME type, for logging."""
     suffix = Path(file_name).suffix.lower().lstrip(".")
     explicit = {
         "wav": "audio/wav",
@@ -212,92 +197,65 @@ def _persist_audio_async(audio_bytes: bytes, original_file_name: str) -> None:
 # Provider call
 # ==========================================================
 
-_model_cache: dict[str, Any] = {}
-_model_lock = threading.Lock()
+_client = None
 
 
-def _build_model(system_instruction: str):
+def _get_client():
     """
-    Gemini model wired through the AI Core proxy, built once per
-    distinct system instruction and reused after that.
+    Shared Hugging Face InferenceClient, built once per process.
 
-    Constructing one resolves an AI Core proxy client - an OAuth token
-    fetch plus a deployment lookup, several seconds on a cold process -
-    so rebuilding it per recording put that cost into every single
-    voice turn. The instruction only varies by spoken language, so the
-    cache stays tiny in practice.
-
-    Unlike the openai-compatible proxy used for chat/embeddings,
-    google_vertexai's GenerativeModel needs a real `model_name` to build
-    its request URI even when `deployment_id` is also given to pin the
-    exact AI Core deployment - passing deployment_id alone leaves the
-    underlying vertexai SDK with an empty model name and every call
-    fails with an "Invalid request" URI-templating error.
+    Reused across STT (this module), chat and embeddings - the three
+    model calls in the app all go through huggingface_hub, so there is
+    nothing deployment-specific to resolve here, unlike the old AI Core
+    proxy client this replaced.
     """
-    cached = _model_cache.get(system_instruction)
-    if cached is not None:
-        return cached
+    global _client
+    if _client is None:
+        from huggingface_hub import InferenceClient
 
-    with _model_lock:
-        cached = _model_cache.get(system_instruction)
-        if cached is not None:
-            return cached
-
-        from gen_ai_hub.proxy.native.google_vertexai.clients import GenerativeModel
-
-        kwargs: dict = {
-            "model_name": AICORE_STT_MODEL,
-            "system_instruction": system_instruction,
-        }
-        if AICORE_STT_DEPLOYMENT_ID:
-            kwargs["deployment_id"] = AICORE_STT_DEPLOYMENT_ID
-
-        model = GenerativeModel(**kwargs)
-        _model_cache[system_instruction] = model
-        return model
+        _client = InferenceClient(token=HF_TOKEN or None)
+    return _client
 
 
 def warm_up_transcriber() -> None:
     """
-    Build (and cache) the transcription model without sending audio.
-
-    This is where the AI Core proxy client gets resolved - an OAuth
-    token fetch plus a deployment lookup that costs several seconds
-    once per process. Calling this at startup means the first real
-    recording only pays for the transcription itself. The same proxy
-    client is shared with the chat and embedding calls, so they get
-    warmed as a side effect.
+    Build (and cache) the shared Hugging Face inference client without
+    sending audio. Cheap - there is no OAuth handshake or deployment
+    lookup the way there was with the AI Core proxy - but keeping this
+    call means backend.app's startup warmup needs no further changes.
     """
-    _build_model(TRANSCRIPTION_INSTRUCTION)
+    _get_client()
 
 
 def _transcribe_bytes(audio_bytes: bytes, mime_type: str, language: Optional[str]) -> str:
-    """Send audio to the deployed Gemini model and return the transcript."""
-    from vertexai.generative_models import GenerationConfig, Part
+    """Send audio to the Hugging Face ASR endpoint and return the transcript."""
+    client = _get_client()
 
-    instruction = TRANSCRIPTION_INSTRUCTION
-    if language:
-        instruction += f"\nThe technician is speaking {language}. Transcribe in that language."
-
-    model_name = AICORE_STT_DEPLOYMENT_ID or AICORE_STT_MODEL
-    logger.info("Transcribing %d bytes (%s) via %s", len(audio_bytes), mime_type, model_name)
+    logger.info("Transcribing %d bytes (%s) via %s", len(audio_bytes), mime_type, HF_STT_MODEL)
 
     try:
-        model = _build_model(instruction)
-        response = model.generate_content(
-            [
-                Part.from_data(data=audio_bytes, mime_type=mime_type),
-                "Transcribe this recording.",
-            ],
-            generation_config=GenerationConfig(temperature=0.0),
-        )
+        try:
+            kwargs = {"model": HF_STT_MODEL}
+            if language:
+                # Forwarded as-is to whichever provider serves the model;
+                # a provider that doesn't recognise it just ignores it.
+                kwargs["extra_body"] = {
+                    "generate_kwargs": {"language": language, "task": "transcribe"}
+                }
+            output = client.automatic_speech_recognition(audio_bytes, **kwargs)
+        except TypeError:
+            # Older huggingface_hub builds don't accept extra_body here.
+            output = client.automatic_speech_recognition(audio_bytes, model=HF_STT_MODEL)
     except Exception as exc:  # noqa: BLE001 - provider SDK exceptions vary
         raise TranscriptionError(f"Speech-to-text failed: {exc}") from exc
 
-    text = (getattr(response, "text", "") or "").strip()
+    text = getattr(output, "text", None)
+    if text is None:
+        text = output if isinstance(output, str) else str(output or "")
+    text = text.strip()
 
-    # A multimodal model occasionally wraps its answer in quotes or
-    # prefixes it despite the instruction. Strip the common cases.
+    # Whisper occasionally wraps its answer in quotes or a preamble despite
+    # being a plain transcription model. Strip the common cases.
     if text.startswith(("Transcript:", "TRANSCRIPT:")):
         text = text.split(":", 1)[1].strip()
     text = text.strip('"').strip()

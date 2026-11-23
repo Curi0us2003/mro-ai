@@ -143,12 +143,12 @@ from backend.sftp_service import (
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger("mro_copilot.app")
 
-# The SAP AI Core SDKs log every request and the entire response body at
-# DEBUG, on loggers they configure themselves - so a deployment listing
-# or a full chat completion lands in the application log regardless of
+# huggingface_hub and its HTTP stack log every request and the entire
+# response body at DEBUG, on loggers they configure themselves - so a
+# full chat completion lands in the application log regardless of
 # LOG_LEVEL. Keep them at WARNING; set LOG_LEVEL=DEBUG and raise these
 # by hand if a provider call actually needs tracing.
-for _noisy in ("ai_core_sdk", "ai-api-client-sdk", "httpx", "urllib3"):
+for _noisy in ("huggingface_hub", "httpx", "urllib3"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 # ==========================================================
@@ -378,8 +378,14 @@ def _warm_up() -> None:
 
         Piper voice load            ~4.0s   parses a ~50 MB ONNX graph
         Piper first synthesis       ~5.2s   ONNX warmup; ~0.1s thereafter
-        AI Core proxy client init   ~4.2s   OAuth token + deployment lookup
         HANA connection             ~3.7s   TCP + TLS handshake
+
+    The Hugging Face Inference API needs no comparable client warmup -
+    each call is a plain bearer-token HTTP request, not a proxy client
+    resolved from an OAuth handshake the way SAP AI Core was - but a
+    model that is not already warm on its inference provider can still
+    add a few seconds of cold-start latency to the *first* real call,
+    which no amount of local warmup avoids.
 
     That is well over ten seconds of dead air on the first reply. Each
     step is best-effort: a warmup failure is logged and skipped, never
@@ -404,16 +410,16 @@ def _warm_up() -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Warmup: Piper synthesis failed: %s", exc)
 
-    # Building the transcription model resolves the AI Core proxy
-    # client, which is the slow part; the same client is then reused by
-    # the chat and embedding calls too.
+    # Builds the shared Hugging Face InferenceClient, reused by the chat
+    # and embedding calls too. Cheap compared to the old AI Core proxy
+    # client, but still worth doing off the first request's critical path.
     try:
         from backend.speech_to_text import warm_up_transcriber
 
         warm_up_transcriber()
-        logger.info("Warmup: AI Core proxy client ready")
+        logger.info("Warmup: Hugging Face inference client ready")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Warmup: AI Core proxy client unavailable: %s", exc)
+        logger.warning("Warmup: Hugging Face inference client unavailable: %s", exc)
 
     logger.info("Warmup complete - first voice turn will not pay startup costs")
 
@@ -654,9 +660,9 @@ def register_routes(app: Flask) -> None:
     def send_voice_message(session_id):
         """
         Voice turn: technician uploads an audio recording, it's
-        transcribed by the Gemini deployment in AI Core, sent to the
-        agent, and the reply is both returned as text and synthesized
-        back to speech locally with Piper.
+        transcribed by Whisper via the Hugging Face Inference API, sent
+        to the agent, and the reply is both returned as text and
+        synthesized back to speech locally with Piper.
 
         Expects a multipart/form-data body with an 'audio' file field.
         """
