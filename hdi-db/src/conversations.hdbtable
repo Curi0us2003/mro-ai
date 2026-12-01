@@ -1,0 +1,12 @@
+COLUMN TABLE "CONVERSATIONS" (
+    "MESSAGE_ID"  NVARCHAR(36) NOT NULL,
+
+    -- Nullable: a turn can be logged before a record exists yet, or may
+    -- never create one (a manual-only question). See backend/agent.py.
+    "RECORD_ID"   NVARCHAR(36),
+
+    "ROLE"        NVARCHAR(20) NOT NULL,
+    "MESSAGE"     NCLOB,
+    "CREATED_AT"  TIMESTAMP,
+    PRIMARY KEY ("MESSAGE_ID")
+)

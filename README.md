@@ -315,7 +315,8 @@ mro-ai/
 ├── certs/                          Self-signed dev certificate (gitignored)
 ├── logs/                           Application logs (gitignored)
 │
-├── schema_record_photos.sql        DDL for the optional RECORD_PHOTOS table
+├── schema_record_photos.sql        DDL for the optional RECORD_PHOTOS table (plain-schema setup)
+├── hdi-db/                          Equivalent schema as an HDI container (see hdi-db/README.md)
 ├── requirements.txt
 ├── .env                            Not committed - copy from .env.example
 ├── .env.example

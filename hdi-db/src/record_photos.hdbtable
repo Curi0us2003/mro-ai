@@ -1,0 +1,18 @@
+-- Mirrors schema_record_photos.sql (the manual-DDL version for a plain
+-- schema) - see that file for the full rationale. Optional feature: the
+-- app detects whether this table exists and hides photo attachments
+-- until it does.
+COLUMN TABLE "RECORD_PHOTOS" (
+    "PHOTO_ID"     NVARCHAR(36)  NOT NULL,
+    "RECORD_ID"    NVARCHAR(36)  NOT NULL,
+    "FILE_NAME"    NVARCHAR(255),
+    "MIME_TYPE"    NVARCHAR(100),
+    "BYTE_SIZE"    INTEGER,
+    "WIDTH"        INTEGER,
+    "HEIGHT"       INTEGER,
+    "CAPTION"      NVARCHAR(500),
+    "IMAGE_DATA"   BLOB,
+    "UPLOADED_BY"  NVARCHAR(36),
+    "CREATED_AT"   TIMESTAMP,
+    PRIMARY KEY ("PHOTO_ID")
+)

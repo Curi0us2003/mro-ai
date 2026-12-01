@@ -1,0 +1,11 @@
+{
+  "name": "mro-ai-db",
+  "version": "1.0.0",
+  "description": "HDI container table definitions for the mro-ai app (USERS, MANUALS, MANUAL_CHUNKS, MAINTENANCE_RECORDS, CONVERSATIONS, RECORD_PHOTOS). Deploy with `npm install && npm start` once VCAP_SERVICES (or default-env.json) points at the mro-ai-db HDI container service instance.",
+  "scripts": {
+    "start": "node node_modules/@sap/hdi-deploy/deploy.js"
+  },
+  "dependencies": {
+    "@sap/hdi-deploy": "^4"
+  }
+}

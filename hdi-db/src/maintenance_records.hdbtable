@@ -1,0 +1,19 @@
+COLUMN TABLE "MAINTENANCE_RECORDS" (
+    "RECORD_ID"            NVARCHAR(36)  NOT NULL,
+    "AIRCRAFT_REG"         NVARCHAR(20),
+    "COMPONENT"            NVARCHAR(200),
+    "FINDING"              NCLOB,
+    "SEVERITY"             NVARCHAR(20),
+    "LOCATION"             NVARCHAR(200),
+    "RECOMMENDED_ACTION"   NCLOB,
+    "TECHNICIAN"           NVARCHAR(200),
+    "TECHNICIAN_USER_ID"   NVARCHAR(36),
+    "INSPECTION_TS"        TIMESTAMP,
+
+    -- OPEN -> COMPLETE -> CLOSED. See backend/agent.py for the vocabulary
+    -- and backend/database.py for the transitions.
+    "STATUS"               NVARCHAR(20) NOT NULL DEFAULT 'OPEN',
+
+    "CREATED_AT"           TIMESTAMP,
+    PRIMARY KEY ("RECORD_ID")
+)
