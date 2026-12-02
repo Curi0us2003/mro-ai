@@ -197,6 +197,8 @@ The technician's assistant. One instance per active inspection session, kept in 
 | `get_current_record` | Reads back the record state built so far in this conversation, including its photo count. |
 | `start_new_finding` | Detaches the session from the current record so the next utterance starts a fresh finding. Refuses while a technician-mandatory field is still missing. |
 
+> **Known limitation of the default local model:** `Qwen2.5-1.5B-Instruct` reliably calls a tool when there's one obvious trigger (e.g. a knowledge-base lookup), but is **not** reliably proactive about calling `create_or_update_maintenance_record` mid-conversation the way a larger hosted model was. This was tested directly - merging system messages, a front-loaded directive, a one-shot worked example, and a dedicated JSON-extraction fallback were all tried and none fixed it consistently; it's a genuine capability ceiling at this model size, not a bug in the tool-calling plumbing (which is independently verified working). In practice this means the supervisor's manual edit UI (see `PATCH /api/records/<id>`) will need to fill gaps more often than it did with a larger model. Swap in a bigger `LOCAL_CHAT_MODEL` if you have the CPU/RAM to spare and want more reliable proactive logging, or see the Hugging Face migration note below for the hosted-API alternative.
+
 Three entry points exist for a turn:
 
 - `send()` — blocks until the full reply is ready (used by the non-streaming `/message` and `/voice` routes, useful for testing).
