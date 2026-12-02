@@ -644,6 +644,8 @@ cf start mro-ai
 
 First boot downloads all three models' weights into the container's filesystem, so expect it to take a few minutes longer than a restart of an already-warm instance - and because that filesystem doesn't persist across a fresh `cf push`, every redeploy re-downloads them.
 
+**Every `cf push` resets secrets.** A manifest-driven push overwrites the app's env vars with exactly what's in `manifest.yml` (which deliberately has none) - any `cf set-env` values from before get wiped. Re-run `python set_cf_env.py` after every `cf push`, before `cf start`/`cf restart` picks it up.
+
 ---
 
 # 📚 Ingesting Maintenance Manuals
