@@ -1,0 +1,26 @@
+# Cloud Foundry deployment manifest for mro-ai.
+#
+# Deliberately contains NO secrets - HANA_*, SECRET_KEY and HF_TOKEN are
+# set separately with `cf set-env` (see hdi-db/README.md-style notes in
+# the main README's "Running on Cloud Foundry" section) so they never
+# end up committed here.
+#
+# Single instance only: technician/supervisor sessions live in an
+# in-memory dict (backend/app.py SESSIONS/ASSISTANTS) with no shared
+# store - scaling to more than one instance would route a session's
+# later requests to an instance that's never heard of it. See the
+# README's Future Roadmap for the Redis-backed version of this that
+# would allow more than one instance.
+applications:
+  - name: mro-ai
+    memory: 8G
+    disk_quota: 4G
+    instances: 1
+    stack: cflinuxfs4
+    buildpacks:
+      - python_buildpack
+    env:
+      HTTPS_ADHOC: "false"
+      SESSION_COOKIE_SECURE: "true"
+      DEBUG: "false"
+      WARMUP_ON_STARTUP: "true"

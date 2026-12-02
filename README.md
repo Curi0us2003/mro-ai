@@ -612,6 +612,33 @@ flask --app backend.app run --host 0.0.0.0 --port 5000
 
 ---
 
+# ☁️ Running on Cloud Foundry
+
+Deployment files: [`manifest.yml`](manifest.yml), [`Procfile`](Procfile), [`runtime.txt`](runtime.txt), [`.cfignore`](.cfignore).
+
+**Single instance only.** Technician/supervisor sessions live in an in-memory dict (`SESSIONS`/`ASSISTANTS` in `backend/app.py`), not a shared store - running more than one instance would route a session's later requests to an instance that never saw it created. `manifest.yml` pins `instances: 1`, and the `Procfile` runs gunicorn with `--workers 1` for the same reason (see the README's Future Roadmap for the Redis-backed version of this that would lift that limit).
+
+**Memory.** The three local models (chat, embeddings, speech-to-text) need real RAM once all loaded - `manifest.yml` requests 8G. `HTTPS_ADHOC` is set to `false` for CF (the platform's router already terminates TLS, so the self-signed-cert dance this app does for local dev is unnecessary and would just be redundant there) and `SESSION_COOKIE_SECURE` to `true` (the app actually is served over HTTPS in that case).
+
+**Secrets are never in the manifest.** Push once without starting, so you can set them before the app actually boots:
+
+```bash
+cf push --no-start
+cf set-env mro-ai SECRET_KEY <value>
+cf set-env mro-ai HANA_HOST <value>
+cf set-env mro-ai HANA_PORT 443
+cf set-env mro-ai HANA_USER <value>
+cf set-env mro-ai HANA_PASSWORD <value>
+cf set-env mro-ai HANA_SCHEMA <value>
+cf set-env mro-ai HANA_ENCRYPT true
+cf set-env mro-ai HF_TOKEN <value>   # optional - see Environment Variables above
+cf start mro-ai
+```
+
+First boot downloads all three models' weights into the container's filesystem, so expect it to take a few minutes longer than a restart of an already-warm instance - and because that filesystem doesn't persist across a fresh `cf push`, every redeploy re-downloads them.
+
+---
+
 # 📚 Ingesting Maintenance Manuals
 
 Drop PDF manuals into `manuals/`, then run:

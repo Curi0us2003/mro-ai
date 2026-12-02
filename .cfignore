@@ -1,0 +1,29 @@
+# What NOT to upload to Cloud Foundry on `cf push`.
+# Unlike .gitignore, this only controls what reaches the droplet build -
+# it has no effect on git.
+
+.git/
+.venv/
+__pycache__/
+*.pyc
+
+# Local dev certs - CF's router terminates TLS, the app never needs these there.
+certs/
+
+# Runtime-generated data - recreated fresh in the deployed container anyway.
+uploads/*
+!uploads/.gitkeep
+generated_reports/*
+!generated_reports/.gitkeep
+audio_output/*
+!audio_output/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# Never ship local secrets or the local dev venv/toolchain.
+.env
+hdi-db/node_modules/
+hdi-db/default-env.json
+
+# Local scratch/test files, not part of the app.
+scratch_*.py
