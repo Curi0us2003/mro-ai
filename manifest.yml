@@ -14,7 +14,7 @@
 applications:
   - name: mro-ai
     memory: 8G
-    disk_quota: 4G
+    disk_quota: 10240M
     instances: 1
     stack: cflinuxfs4
     buildpacks:
@@ -24,3 +24,7 @@ applications:
       SESSION_COOKIE_SECURE: "true"
       DEBUG: "false"
       WARMUP_ON_STARTUP: "true"
+      # Without this, pip keeps a second copy of every downloaded wheel
+      # (torch alone is ~800MB) alongside the installed packages, which
+      # overflows the staging container's build-cache compression step.
+      PIP_NO_CACHE_DIR: "1"
