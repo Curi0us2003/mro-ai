@@ -14,7 +14,7 @@ Responsibilities
 • Define project directories
 • Create required folders if they don't exist
 • Store SAP HANA Cloud configuration
-• Store Hugging Face Inference API configuration
+• Store local-model configuration (weights sourced from Hugging Face)
 • Store Piper text-to-speech configuration
 • Store application constants
 
@@ -30,18 +30,23 @@ Example:
 
 Model hosting
 -------------
-Every model now comes from Hugging Face, through its hosted
-Inference API (https://huggingface.co/docs/api-inference):
+Every model's weights come from the Hugging Face Hub, but every model
+now RUNS LOCALLY on this machine rather than through a hosted API:
 
-    chat            HF_CHAT_MODEL        (OpenAI-compatible router,
-                                           tool/function calling)
-    embeddings      HF_EMBEDDING_MODEL   (feature-extraction)
-    speech-to-text  HF_STT_MODEL         (automatic-speech-recognition,
-                                           Whisper by default)
+    chat            LOCAL_CHAT_MODEL       (backend/local_llm.py,
+                                             transformers + PyTorch)
+    embeddings      LOCAL_EMBEDDING_MODEL  (backend/embeddings.py,
+                                             sentence-transformers)
+    speech-to-text  LOCAL_STT_MODEL        (backend/speech_to_text.py,
+                                             faster-whisper)
 
-Text-to-speech runs locally with Piper, because Hugging Face's
-Inference API is not used for speech synthesis here. Nothing in
-this application talks to SAP AI Core or Azure OpenAI.
+This is deliberate: Hugging Face's hosted Inference Providers now
+require a paid balance for every model and provider, including HF's
+own infra - there is no free hosted option any more. Running the
+weights locally is genuinely free and has no per-turn network call.
+Text-to-speech runs locally with Piper for the same reason it always
+did - no hosted TTS model existed for this project to call either way.
+Nothing in this application talks to SAP AI Core or Azure OpenAI.
 ==============================================================
 """
 
@@ -216,48 +221,72 @@ HANA_HDI_USER = os.getenv("HANA_HDI_USER", "")
 HANA_HDI_PASSWORD = os.getenv("HANA_HDI_PASSWORD", "")
 
 # ==========================================================
-# Hugging Face Inference API
+# Local AI models (weights from the Hugging Face Hub, run here)
 # ==========================================================
-# A single access token drives all three model calls below. Create
-# one (read access is enough) at:
-#     https://huggingface.co/settings/tokens
+# Every model call - chat, embeddings, speech-to-text - runs locally
+# with no per-request cost and no network dependency once the weights
+# are cached, rather than against a hosted API. This is a deliberate
+# change from calling Hugging Face's hosted Inference Providers: as of
+# this writing that service requires a paid balance (pre-paid credits
+# or a PRO subscription) for every model and every provider, including
+# HF's own always-on-HF-infra models - confirmed live against this
+# project's own account, where every call returned 402 Payment
+# Required. Running the weights locally is what actually gets this to
+# $0, and it also means no per-turn network round trip.
 #
-# Chat goes through HF's OpenAI-compatible router, which proxies to
-# whichever inference provider actually serves the chosen model with
-# tool/function calling support - so the request/response shape the
-# rest of this codebase relies on (response.choices[0].message.tool_calls,
-# streamed .delta.content, etc.) is unchanged from before.
+# HF_TOKEN is optional here (unlike when calling the hosted API) -
+# none of the default models are gated, so it only matters for a
+# higher Hub download rate limit or if you swap in a gated model.
+# Create one at https://huggingface.co/settings/tokens if needed.
 
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 
 # ----------------------------------------------------------
 # Models
 # ----------------------------------------------------------
-# Any model id from https://huggingface.co/models that a provider
-# behind the HF router serves. Being listed on the Hub is not
-# enough - the model must actually be live with an inference
-# provider; the Hub's "Inference Providers" widget on a model page
-# shows which ones serve it.
+# Any model id from https://huggingface.co/models. The first use of
+# each downloads and caches its weights (huggingface_hub's usual
+# cache, ~/.cache/huggingface by default) - everything after that is
+# a local load, no network call.
 
-HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "meta-llama/Llama-3.3-70B-Instruct")
+# An instruct model whose chat template supports tool/function calling
+# (backend/local_llm.py parses Qwen's <tool_call> block format - a
+# different model family may need that parsing adjusted). Kept small
+# on purpose: this runs on CPU, and a 1.5B model answers in a few
+# seconds where a 70B model would take minutes.
+LOCAL_CHAT_MODEL = os.getenv("LOCAL_CHAT_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
 
-HF_EMBEDDING_MODEL = os.getenv("HF_EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
+# Upper bound on a single reply's length. The system prompt already
+# asks for short, spoken-style replies (see backend/agent.py), so this
+# is a safety cap, not a target - raising it mostly costs CPU time on
+# runs that hit it.
+LOCAL_CHAT_MAX_NEW_TOKENS = int(os.getenv("LOCAL_CHAT_MAX_NEW_TOKENS", "512"))
 
-HF_STT_MODEL = os.getenv("HF_STT_MODEL", "openai/whisper-large-v3")
+# A sentence-transformers-compatible embedding model, run locally via
+# the sentence-transformers library (backend/embeddings.py).
+LOCAL_EMBEDDING_MODEL = os.getenv("LOCAL_EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
+
+# A faster-whisper model size/name (tiny, base, small, medium, large-v3,
+# or a specific Systran/faster-whisper-* repo id). "small" balances
+# accuracy against CPU latency; drop to "base" if turns feel slow, or
+# raise to "medium"/"large-v3" if transcripts need more accuracy and
+# the extra latency is acceptable.
+LOCAL_STT_MODEL = os.getenv("LOCAL_STT_MODEL", "small")
 
 # ----------------------------------------------------------
 # Embedding vector width
 # ----------------------------------------------------------
-# BAAI/bge-base-en-v1.5 (the default HF_EMBEDDING_MODEL) produces
+# BAAI/bge-base-en-v1.5 (the default LOCAL_EMBEDDING_MODEL) produces
 # 768-dimensional vectors. This value MUST match the width of
 # MANUAL_CHUNKS.EMBEDDING in HANA - REAL_VECTOR width cannot be
-# altered after the table is created, so changing either HF_EMBEDDING_MODEL
-# or EMBEDDING_DIM means dropping/recreating MANUAL_CHUNKS at the new
-# width and re-running `python -m backend.scripts.ingest_manuals --force`.
+# altered after the table is created, so changing either
+# LOCAL_EMBEDDING_MODEL or EMBEDDING_DIM means dropping/recreating
+# MANUAL_CHUNKS at the new width and re-running
+# `python -m backend.scripts.ingest_manuals --force`.
 
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "768"))
 
-# How many chunks to send per embedding request during ingestion.
+# How many chunks to embed per batch during ingestion.
 EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "64"))
 
 # ==========================================================
@@ -396,8 +425,9 @@ REQUIRED_ENV_VARS = {
     "HANA_PASSWORD": HANA_PASSWORD,
     "HANA_SCHEMA": HANA_SCHEMA,
     "SECRET_KEY": SECRET_KEY,
-    "HF_TOKEN": HF_TOKEN,
 }
+# HF_TOKEN is intentionally not required - every model now runs locally
+# (see "Local AI models" above), and none of the defaults are gated.
 
 missing = [
     key

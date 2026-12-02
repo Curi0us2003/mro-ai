@@ -10,14 +10,17 @@ Single point of access for turning text into vectors.
 
 Ingestion, the agent's knowledge-search tool, and anything else
 that needs a vector calls embed_texts() / embed_query() here -
-nothing else in the project talks to a model provider directly.
+nothing else in the project talks to a model directly.
 
 Provider
 --------
-Hugging Face Inference API, via huggingface_hub.InferenceClient.
-The model is HF_EMBEDDING_MODEL (BAAI/bge-base-en-v1.5 by
-default, 768 dimensions), reached through the `feature-extraction`
-task.
+Runs entirely locally via sentence-transformers. The model
+(LOCAL_EMBEDDING_MODEL, BAAI/bge-base-en-v1.5 by default, 768
+dimensions) is downloaded once from the Hugging Face Hub and cached;
+every call after that is a local forward pass, no network call and
+no cost. This replaced a hosted-API version after Hugging Face's
+Inference Providers started requiring a paid balance for every
+model/provider, confirmed live against this project's own account.
 
 IMPORTANT
 ---------
@@ -25,109 +28,55 @@ No os.getenv() here - everything comes from backend.config.
 
 Install
 -------
-    pip install huggingface_hub
+    pip install sentence-transformers
 ==============================================================
 """
 
 from __future__ import annotations
 
 import logging
-import time
-from typing import Iterable, Sequence
+import threading
+from typing import Iterable
 
-from backend.config import (
-    HF_TOKEN,
-    HF_EMBEDDING_MODEL,
-    EMBEDDING_DIM,
-    EMBEDDING_BATCH_SIZE,
-    LOG_LEVEL,
-)
+from backend.config import LOCAL_EMBEDDING_MODEL, EMBEDDING_DIM, LOG_LEVEL
 
 logger = logging.getLogger("mro_copilot.embeddings")
 logger.setLevel(LOG_LEVEL)
 
-_MAX_RETRIES = 4
-_RETRY_BACKOFF = 2.0  # seconds, doubled each attempt
-
 
 class EmbeddingError(RuntimeError):
-    """Raised when the embedding provider fails after all retries."""
+    """Raised when local embedding generation fails."""
 
 
 # ==========================================================
-# Provider client
+# Model loading - a singleton, loaded once per process.
 # ==========================================================
 
-_client = None
+_model = None
+_load_lock = threading.Lock()
 
 
-def _get_client():
-    """Lazily build the shared InferenceClient - one per process."""
-    global _client
-    if _client is None:
-        from huggingface_hub import InferenceClient
+def _get_model():
+    global _model
+    if _model is not None:
+        return _model
 
-        _client = InferenceClient(token=HF_TOKEN or None)
-    return _client
+    with _load_lock:
+        if _model is not None:
+            return _model
 
+        from sentence_transformers import SentenceTransformer
 
-def _pool(vector) -> list[float]:
-    """
-    Reduce one model output to a single embedding vector.
+        logger.info("Loading local embedding model '%s' (first call only)...", LOCAL_EMBEDDING_MODEL)
+        _model = SentenceTransformer(LOCAL_EMBEDDING_MODEL)
+        logger.info("Local embedding model ready")
 
-    huggingface_hub's feature_extraction() returns an np.ndarray. A
-    sentence-transformers model (the default) already returns one
-    pooled vector per input - shape (dim,). A plain encoder without a
-    pooling head instead returns one vector per token - shape
-    (tokens, dim) - so that case is mean-pooled over the token axis
-    into the same shape everything downstream expects.
-    """
-    import numpy as np
-
-    arr = np.asarray(vector, dtype=float)
-    if arr.ndim == 1:
-        return arr.tolist()
-    if arr.ndim == 2:
-        return arr.mean(axis=0).tolist()
-    raise EmbeddingError(f"Unexpected embedding shape from provider: {arr.shape}")
+    return _model
 
 
-# ==========================================================
-# Provider call
-# ==========================================================
-
-def _embed_batch(texts: Sequence[str]) -> list[list[float]]:
-    """One request per text (the Inference API's feature-extraction
-    endpoint takes a single string), returned in input order."""
-    client = _get_client()
-    vectors: list[list[float]] = []
-    for text in texts:
-        result = client.feature_extraction(text, model=HF_EMBEDDING_MODEL)
-        vectors.append(_pool(result))
-    return vectors
-
-
-def _embed_batch_with_retry(texts: Sequence[str]) -> list[list[float]]:
-    delay = _RETRY_BACKOFF
-    last_error: Exception | None = None
-
-    for attempt in range(1, _MAX_RETRIES + 1):
-        try:
-            return _embed_batch(texts)
-        except Exception as exc:  # noqa: BLE001 - provider SDK exceptions vary
-            last_error = exc
-            if attempt == _MAX_RETRIES:
-                break
-            logger.warning(
-                "Embedding attempt %d/%d failed (%s). Retrying in %.0fs.",
-                attempt, _MAX_RETRIES, exc, delay,
-            )
-            time.sleep(delay)
-            delay *= 2
-
-    raise EmbeddingError(
-        f"Embedding failed after {_MAX_RETRIES} attempts: {last_error}"
-    ) from last_error
+def warm_up() -> None:
+    """Load (and cache) the embedding model without embedding anything real."""
+    _get_model()
 
 
 # ==========================================================
@@ -137,28 +86,24 @@ def _embed_batch_with_retry(texts: Sequence[str]) -> list[list[float]]:
 def embed_texts(texts: Iterable[str]) -> list[list[float]]:
     """
     Embed many texts (manual chunks). Returns one vector per input,
-    in the same order, batched to keep request sizes sane.
+    in the same order.
     """
     items = list(texts)
     if not items:
         return []
 
-    vectors: list[list[float]] = []
-    for start in range(0, len(items), EMBEDDING_BATCH_SIZE):
-        batch = items[start:start + EMBEDDING_BATCH_SIZE]
-        vectors.extend(_embed_batch_with_retry(batch))
-        logger.info("Embedded %d/%d chunks", len(vectors), len(items))
+    model = _get_model()
+    try:
+        vectors = model.encode(items, show_progress_bar=False, convert_to_numpy=True)
+    except Exception as exc:  # noqa: BLE001 - surfaced as our own error type
+        raise EmbeddingError(f"Local embedding failed: {exc}") from exc
 
-    sizes = {len(v) for v in vectors}
-    if len(sizes) > 1:
-        raise EmbeddingError(f"Provider returned mixed vector sizes: {sorted(sizes)}")
-
-    return vectors
+    return [vector.tolist() for vector in vectors]
 
 
 def embed_query(text: str) -> list[float]:
     """Embed a single technician question for semantic search."""
-    return _embed_batch_with_retry([text])[0]
+    return embed_texts([text])[0]
 
 
 def get_embedding_dimension() -> int:
@@ -174,6 +119,6 @@ def get_embedding_dimension() -> int:
 
 if __name__ == "__main__":
     logging.basicConfig(level=LOG_LEVEL)
-    print(f"Model     : {HF_EMBEDDING_MODEL}")
+    print(f"Model     : {LOCAL_EMBEDDING_MODEL}")
     print(f"Configured: {EMBEDDING_DIM}")
     print(f"Actual    : {get_embedding_dimension()}")

@@ -143,12 +143,12 @@ from backend.sftp_service import (
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger("mro_copilot.app")
 
-# huggingface_hub and its HTTP stack log every request and the entire
-# response body at DEBUG, on loggers they configure themselves - so a
-# full chat completion lands in the application log regardless of
-# LOG_LEVEL. Keep them at WARNING; set LOG_LEVEL=DEBUG and raise these
-# by hand if a provider call actually needs tracing.
-for _noisy in ("huggingface_hub", "httpx", "urllib3"):
+# transformers/huggingface_hub log progress bars and download chatter
+# at INFO/DEBUG on loggers they configure themselves, which would
+# otherwise clutter the application log on every model's first load.
+# Keep them at WARNING; set LOG_LEVEL=DEBUG and raise these by hand if
+# a model load actually needs tracing.
+for _noisy in ("huggingface_hub", "transformers", "sentence_transformers", "httpx", "urllib3"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 # ==========================================================
@@ -376,21 +376,23 @@ def _warm_up() -> None:
 
     Measured cold costs on a developer machine:
 
-        Piper voice load            ~4.0s   parses a ~50 MB ONNX graph
-        Piper first synthesis       ~5.2s   ONNX warmup; ~0.1s thereafter
-        HANA connection             ~3.7s   TCP + TLS handshake
+        Piper voice load             ~4.0s   parses a ~50 MB ONNX graph
+        Piper first synthesis        ~5.2s   ONNX warmup; ~0.1s thereafter
+        HANA connection              ~3.7s   TCP + TLS handshake
+        Local chat model load        several seconds, CPU-dependent -
+                                      downloads weights on the very first
+                                      run ever, then loads from local cache
+        Local embedding model load   a second or two, same caching
+        Local speech-to-text load    a second or two, same caching
 
-    The Hugging Face Inference API needs no comparable client warmup -
-    each call is a plain bearer-token HTTP request, not a proxy client
-    resolved from an OAuth handshake the way SAP AI Core was - but a
-    model that is not already warm on its inference provider can still
-    add a few seconds of cold-start latency to the *first* real call,
-    which no amount of local warmup avoids.
-
-    That is well over ten seconds of dead air on the first reply. Each
-    step is best-effort: a warmup failure is logged and skipped, never
-    fatal, because the real request path reports these problems far
-    better than a boot-time crash would.
+    Every model now runs locally (see backend/local_llm.py for why -
+    Hugging Face's hosted Inference Providers stopped offering any free
+    tier), so "warm" here means "weights loaded into this process," not
+    "a remote endpoint is responsive." That is still well over ten
+    seconds of dead air on the first reply if left unpaid-for. Each step
+    is best-effort: a warmup failure is logged and skipped, never fatal,
+    because the real request path reports these problems far better
+    than a boot-time crash would.
     """
     from backend.database import warm_pool
 
@@ -410,16 +412,29 @@ def _warm_up() -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Warmup: Piper synthesis failed: %s", exc)
 
-    # Builds the shared Hugging Face InferenceClient, reused by the chat
-    # and embedding calls too. Cheap compared to the old AI Core proxy
-    # client, but still worth doing off the first request's critical path.
+    try:
+        from backend.local_llm import warm_up as warm_up_chat
+
+        warm_up_chat()
+        logger.info("Warmup: local chat model loaded")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Warmup: local chat model failed to load: %s", exc)
+
+    try:
+        from backend.embeddings import warm_up as warm_up_embeddings
+
+        warm_up_embeddings()
+        logger.info("Warmup: local embedding model loaded")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Warmup: local embedding model failed to load: %s", exc)
+
     try:
         from backend.speech_to_text import warm_up_transcriber
 
         warm_up_transcriber()
-        logger.info("Warmup: Hugging Face inference client ready")
+        logger.info("Warmup: local speech-to-text model loaded")
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Warmup: Hugging Face inference client unavailable: %s", exc)
+        logger.warning("Warmup: local speech-to-text model failed to load: %s", exc)
 
     logger.info("Warmup complete - first voice turn will not pay startup costs")
 
@@ -660,7 +675,7 @@ def register_routes(app: Flask) -> None:
     def send_voice_message(session_id):
         """
         Voice turn: technician uploads an audio recording, it's
-        transcribed by Whisper via the Hugging Face Inference API, sent
+        transcribed by a local Whisper model (faster-whisper), sent
         to the agent, and the reply is both returned as text and
         synthesized back to speech locally with Piper.
 

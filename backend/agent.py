@@ -7,10 +7,10 @@ AI Reasoning Layer (Agent)
 Purpose
 -------
 This module implements the conversational assistant that talks
-to the technician. It is powered by a chat model served through
-the Hugging Face Inference API (HF_CHAT_MODEL, an OpenAI-compatible
-router with tool/function-calling support), and uses function/tool
-calling to:
+to the technician. It is powered by a chat model running locally
+(backend.local_llm, LOCAL_CHAT_MODEL - weights sourced from the
+Hugging Face Hub but run on this machine, not a hosted API), and
+uses function/tool calling to:
 
     • Ask contextual follow-up questions until a maintenance
       finding is complete (aircraft, component, finding,
@@ -57,8 +57,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from backend.config import (
-    HF_TOKEN,
-    HF_CHAT_MODEL,
     TOP_K_RESULTS,
     MIN_RELEVANCE_SCORE,
     LOG_LEVEL,
@@ -336,53 +334,28 @@ TOOLS = [
 
 
 # ==========================================================
-# Chat completion through the Hugging Face Inference API
+# Chat completion through the local model
 # --------------------------------------------------------
-# huggingface_hub.InferenceClient.chat_completion() is built to be a
-# drop-in for the OpenAI chat-completions shape - same request kwargs
-# (messages, tools, tool_choice, stream), same response shape
-# (choices[0].message.tool_calls, streamed choices[0].delta.content).
-# That is what lets everything below this point - the tool-calling
-# loop, the streaming accumulation - stay provider-agnostic.
+# backend.local_llm reproduces just enough of the OpenAI chat-
+# completions shape (choices[0].message.tool_calls, streamed
+# choices[0].delta.content) that everything below this point - the
+# tool-calling loop, the streaming accumulation - needed no changes
+# when chat moved from a hosted API to a model running on this
+# machine. See backend/local_llm.py for why (Hugging Face's hosted
+# Inference Providers now require a paid balance for every model).
 # ==========================================================
 
-_client = None
-
-
-def _get_client():
-    """Shared Hugging Face InferenceClient, built once per process."""
-    global _client
-    if _client is None:
-        from huggingface_hub import InferenceClient
-
-        _client = InferenceClient(token=HF_TOKEN or None)
-    return _client
-
-
 def _chat_completion(messages: list[dict], tools: Optional[list] = None, temperature: float = 0.2):
-    kwargs: dict = {"model": HF_CHAT_MODEL, "messages": messages, "temperature": temperature}
+    from backend.local_llm import chat_completion
 
-    if tools:
-        kwargs["tools"] = tools
-        kwargs["tool_choice"] = "auto"
-
-    return _get_client().chat_completion(**kwargs)
+    return chat_completion(messages, tools=tools, temperature=temperature)
 
 
 def _chat_completion_stream(messages: list[dict], tools: Optional[list] = None, temperature: float = 0.2):
     """Same call as _chat_completion, but returns a token-by-token stream."""
-    kwargs: dict = {
-        "model": HF_CHAT_MODEL,
-        "messages": messages,
-        "temperature": temperature,
-        "stream": True,
-    }
+    from backend.local_llm import chat_completion_stream
 
-    if tools:
-        kwargs["tools"] = tools
-        kwargs["tool_choice"] = "auto"
-
-    return _get_client().chat_completion(**kwargs)
+    return chat_completion_stream(messages, tools=tools, temperature=temperature)
 
 
 # ==========================================================

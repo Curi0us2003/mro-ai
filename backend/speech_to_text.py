@@ -11,23 +11,24 @@ be handed to backend.agent.MaintenanceAgent for understanding.
 
 Provider
 --------
-Whisper, served through the Hugging Face Inference API
-(huggingface_hub.InferenceClient.automatic_speech_recognition).
-HF_STT_MODEL defaults to openai/whisper-large-v3.
+Whisper, run locally via faster-whisper (CTranslate2) - no network
+call, no cost. LOCAL_STT_MODEL defaults to "small"; the model's
+weights are downloaded once from the Hugging Face Hub and cached.
+This replaced a hosted-API version after Hugging Face's Inference
+Providers started requiring a paid balance for every model/provider,
+confirmed live against this project's own account.
 
-Unlike the old Gemini-based transcription, the ASR endpoint here
-takes no free-text system instruction - there is no way to prime
-it with the domain vocabulary below. TRANSCRIPTION_VOCABULARY is
-kept purely as documentation of what accurate transcripts need to
-preserve (useful if you swap in a model/endpoint that does accept
-a prompt); the only priming actually applied is the light
-post-processing in _transcribe_bytes() that strips a stray
-preamble or quoting Whisper occasionally adds.
+faster-whisper's transcribe() takes no free-text system instruction -
+there is no way to prime it with the domain vocabulary below.
+TRANSCRIPTION_VOCABULARY is kept purely as documentation of what
+accurate transcripts need to preserve; the only priming actually
+applied is the light post-processing in _transcribe_bytes() that
+strips a stray preamble or quoting Whisper occasionally adds.
 
 Responsibilities
 ----------------
 • Validate incoming audio (format, duration where determinable)
-• Transcribe audio files/bytes via the Hugging Face Inference API
+• Transcribe audio files/bytes with a local faster-whisper model
 • Persist uploaded recordings under UPLOADS_FOLDER
 
 IMPORTANT
@@ -48,6 +49,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+import threading
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -55,8 +57,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from backend.config import (
-    HF_TOKEN,
-    HF_STT_MODEL,
+    LOCAL_STT_MODEL,
     UPLOADS_FOLDER,
     SUPPORTED_AUDIO_FORMATS,
     MAX_RECORDING_DURATION,
@@ -194,65 +195,62 @@ def _persist_audio_async(audio_bytes: bytes, original_file_name: str) -> None:
 
 
 # ==========================================================
-# Provider call
+# Model loading - a singleton, loaded once per process.
 # ==========================================================
 
-_client = None
+_model = None
+_load_lock = threading.Lock()
 
 
-def _get_client():
+def _get_model():
     """
-    Shared Hugging Face InferenceClient, built once per process.
+    Shared faster-whisper model, built once per process.
 
-    Reused across STT (this module), chat and embeddings - the three
-    model calls in the app all go through huggingface_hub, so there is
-    nothing deployment-specific to resolve here, unlike the old AI Core
-    proxy client this replaced.
+    compute_type="int8" is faster-whisper's CPU-friendly quantization -
+    noticeably faster than the default float32 with only a small
+    accuracy cost, which matters more here than raw transcription
+    fidelity (see LOCAL_STT_MODEL's sizing tradeoff in backend/config.py).
     """
-    global _client
-    if _client is None:
-        from huggingface_hub import InferenceClient
+    global _model
+    if _model is not None:
+        return _model
 
-        _client = InferenceClient(token=HF_TOKEN or None)
-    return _client
+    with _load_lock:
+        if _model is not None:
+            return _model
+
+        from faster_whisper import WhisperModel
+
+        logger.info("Loading local speech-to-text model '%s' (first call only)...", LOCAL_STT_MODEL)
+        _model = WhisperModel(LOCAL_STT_MODEL, device="cpu", compute_type="int8")
+        logger.info("Local speech-to-text model ready")
+
+    return _model
 
 
 def warm_up_transcriber() -> None:
-    """
-    Build (and cache) the shared Hugging Face inference client without
-    sending audio. Cheap - there is no OAuth handshake or deployment
-    lookup the way there was with the AI Core proxy - but keeping this
-    call means backend.app's startup warmup needs no further changes.
-    """
-    _get_client()
+    """Load (and cache) the Whisper model without transcribing anything."""
+    _get_model()
 
 
 def _transcribe_bytes(audio_bytes: bytes, mime_type: str, language: Optional[str]) -> str:
-    """Send audio to the Hugging Face ASR endpoint and return the transcript."""
-    client = _get_client()
+    """Transcribe audio locally with faster-whisper and return the transcript."""
+    import io
 
-    logger.info("Transcribing %d bytes (%s) via %s", len(audio_bytes), mime_type, HF_STT_MODEL)
+    model = _get_model()
+
+    logger.info("Transcribing %d bytes (%s) via local %s", len(audio_bytes), mime_type, LOCAL_STT_MODEL)
 
     try:
-        try:
-            kwargs = {"model": HF_STT_MODEL}
-            if language:
-                # Forwarded as-is to whichever provider serves the model;
-                # a provider that doesn't recognise it just ignores it.
-                kwargs["extra_body"] = {
-                    "generate_kwargs": {"language": language, "task": "transcribe"}
-                }
-            output = client.automatic_speech_recognition(audio_bytes, **kwargs)
-        except TypeError:
-            # Older huggingface_hub builds don't accept extra_body here.
-            output = client.automatic_speech_recognition(audio_bytes, model=HF_STT_MODEL)
-    except Exception as exc:  # noqa: BLE001 - provider SDK exceptions vary
+        segments, _info = model.transcribe(
+            io.BytesIO(audio_bytes),
+            language=language,
+            beam_size=1,
+            vad_filter=True,
+        )
+        text = " ".join(segment.text.strip() for segment in segments).strip()
+    except Exception as exc:  # noqa: BLE001 - decoder/model errors vary
         raise TranscriptionError(f"Speech-to-text failed: {exc}") from exc
-
-    text = getattr(output, "text", None)
-    if text is None:
-        text = output if isinstance(output, str) else str(output or "")
-    text = text.strip()
 
     # Whisper occasionally wraps its answer in quotes or a preamble despite
     # being a plain transcription model. Strip the common cases.

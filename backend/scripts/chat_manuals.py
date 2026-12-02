@@ -31,8 +31,6 @@ import sys
 import textwrap
 
 from backend.config import (
-    HF_TOKEN,
-    HF_CHAT_MODEL,
     TOP_K_RESULTS,
     MIN_RELEVANCE_SCORE,
 )
@@ -51,12 +49,9 @@ Rules:
 
 
 def chat_completion(messages: list[dict]) -> str:
-    from huggingface_hub import InferenceClient
+    from backend.local_llm import chat_completion as local_chat_completion
 
-    client = InferenceClient(token=HF_TOKEN or None)
-    response = client.chat_completion(
-        model=HF_CHAT_MODEL, messages=messages, temperature=0.1
-    )
+    response = local_chat_completion(messages, temperature=0.1)
     return response.choices[0].message.content or ""
 
 

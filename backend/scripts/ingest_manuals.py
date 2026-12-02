@@ -8,10 +8,10 @@ Purpose
 -------
 Read every PDF aircraft manual in the `manuals/` folder, split
 it into overlapping text chunks, generate embeddings for each
-chunk using the embedding model served through the Hugging Face
-Inference API, and store everything in SAP HANA Cloud so the
-agent can retrieve relevant passages via semantic search
-(backend.database.semantic_search).
+chunk using a local embedding model (weights sourced from the
+Hugging Face Hub, run on this machine - see backend.embeddings),
+and store everything in SAP HANA Cloud so the agent can retrieve
+relevant passages via semantic search (backend.database.semantic_search).
 
 Usage
 -----
@@ -58,7 +58,7 @@ from backend.config import (
     MANUALS_FOLDER,
     CHUNK_SIZE,
     CHUNK_OVERLAP,
-    HF_EMBEDDING_MODEL,
+    LOCAL_EMBEDDING_MODEL,
     EMBEDDING_DIM,
     LOG_LEVEL,
 )
@@ -231,7 +231,7 @@ def ingest_manual_file(path: Path, force: bool = False, dry_run: bool = False) -
         file_hash=digest,
         page_count=page_count,
         chunk_count=len(chunks),
-        embed_model=HF_EMBEDDING_MODEL,
+        embed_model=LOCAL_EMBEDDING_MODEL,
     )
     insert_chunks_bulk(manual_id, path.name, chunks, embeddings)
 
@@ -269,7 +269,7 @@ def ingest_all(
 
         actual_dim = get_embedding_dimension()
         logger.info(
-            "Embedding model %s producing %d dimensions", HF_EMBEDDING_MODEL, actual_dim
+            "Embedding model %s producing %d dimensions", LOCAL_EMBEDDING_MODEL, actual_dim
         )
         if actual_dim != EMBEDDING_DIM:
             sys.exit(

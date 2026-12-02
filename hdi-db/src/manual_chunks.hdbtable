@@ -6,7 +6,7 @@ COLUMN TABLE "MANUAL_CHUNKS" (
     "CHUNK_INDEX"  INTEGER,
     "CONTENT"      NCLOB,
 
-    -- 768 dimensions to match HF_EMBEDDING_MODEL (BAAI/bge-base-en-v1.5).
+    -- 768 dimensions to match LOCAL_EMBEDDING_MODEL (BAAI/bge-base-en-v1.5).
     -- REAL_VECTOR width cannot be changed after the table is created -
     -- see EMBEDDING_DIM in backend/config.py.
     "EMBEDDING"    REAL_VECTOR(768),

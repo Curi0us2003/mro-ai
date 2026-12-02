@@ -7,9 +7,18 @@
 # (drop --break-system-packages if you're using a virtualenv,
 #  which is recommended: python -m venv .venv && source .venv/bin/activate)
 #
-# Every model except text-to-speech now comes from the Hugging
-# Face Inference API. There is no SAP AI Core or Azure OpenAI
-# dependency any more.
+# Every model's weights come from the Hugging Face Hub, but every
+# model runs LOCALLY (transformers/sentence-transformers/faster-
+# whisper) rather than through a hosted API - Hugging Face's hosted
+# Inference Providers now require a paid balance for every model and
+# provider, so this is what keeps the app free. There is no SAP AI
+# Core or Azure OpenAI dependency any more.
+#
+# torch is listed plain below; for a smaller CPU-only download
+# (no bundled CUDA runtime), install it first from PyTorch's own
+# index before running this file:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
 # ==============================================================
 
 # --- Web framework (backend/app.py) --------------------------
@@ -28,13 +37,34 @@ python-dotenv==1.0.1
 # --- SAP HANA Cloud client (backend/database.py) ---------------
 hdbcli==2.23.27
 
-# --- Hugging Face Inference API --------------------------------
-# Powers embeddings (backend/embeddings.py), chat (backend/agent.py)
-# and speech-to-text (backend/speech_to_text.py), all through
-# huggingface_hub.InferenceClient.
+# --- Local chat model (backend/local_llm.py) --------------------
+# Downloads LOCAL_CHAT_MODEL's weights from the Hub once, then runs
+# every chat turn locally. torch here is the CPU build - see the note
+# above this section for the recommended install command.
+torch>=2.2.0
+transformers>=4.46.0
+accelerate>=1.0.0
+
+# --- Local embeddings (backend/embeddings.py) --------------------
+# Downloads LOCAL_EMBEDDING_MODEL's weights from the Hub once, then
+# embeds every chunk/query locally.
+sentence-transformers>=3.2.0
+
+# --- Local speech-to-text (backend/speech_to_text.py) ------------
+# CTranslate2-based Whisper inference - substantially faster on CPU
+# than running Whisper directly through transformers/PyTorch.
+faster-whisper>=1.0.0
+# faster-whisper 1.2.1's audio decoder calls av.open(..., metadata_errors=...),
+# a kwarg PyAV removed in 19.0 - pin below that until faster-whisper
+# updates for the newer PyAV API.
+av<19
+
+# --- Shared model-loading dependency --------------------------
+# Used by transformers/sentence-transformers/faster-whisper to resolve
+# and cache weights from the Hub; not called directly by this project
+# any more (see git history for the brief period it was, calling a
+# hosted Inference API).
 huggingface_hub>=0.26.0
-# feature_extraction() (used for embeddings) returns an np.ndarray -
-# huggingface_hub does not declare numpy as a hard dependency itself.
 numpy>=1.26.0
 
 # --- Local text-to-speech (backend/text_to_speech.py) ---------

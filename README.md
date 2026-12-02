@@ -4,7 +4,7 @@
 >
 > AI Maintenance Voice Assistant is an intelligent, voice-first maintenance assistant that enables aircraft technicians to perform inspections naturally through conversation while automatically generating structured maintenance records, answering technical questions from maintenance manuals, and creating professional maintenance reports.
 >
-> The solution runs on **SAP HANA Cloud** for storage and the **Hugging Face Inference API** for every model it calls, providing an enterprise-ready AI assistant for modern aircraft maintenance operations built entirely on open models.
+> The solution runs on **SAP HANA Cloud** for storage and open models sourced from the **Hugging Face Hub**, run entirely locally (no hosted inference API, no per-call cost), providing an enterprise-ready AI assistant for modern aircraft maintenance operations built entirely on open models.
 
 ---
 
@@ -167,11 +167,11 @@ Every conversation turn is persisted to SAP HANA Cloud, linked to its maintenanc
         └── backend/database.py ────┼── SAP HANA Cloud
                     │                │   (users, manuals,
                     │                │    manual_chunks + vectors,
-        Hugging Face Inference ──────┘    maintenance_records,
-        API                               conversations, record_photos)
-        (HF_CHAT_MODEL,
-         HF_EMBEDDING_MODEL,
-         HF_STT_MODEL / Whisper)
+        Local models (Hub weights, ───┘    maintenance_records,
+        run on this machine)              conversations, record_photos)
+        (LOCAL_CHAT_MODEL,
+         LOCAL_EMBEDDING_MODEL,
+         LOCAL_STT_MODEL / Whisper)
 
  backend/photo_service.py  validates + downscales uploaded damage photos
  backend/pdf_service.py    (ReportLab) renders records as PDF reports
@@ -188,7 +188,7 @@ There are two, and the split between them is deliberate: **one writes, one canno
 
 ## `MaintenanceAgent` — [`backend/agent.py`](backend/agent.py)
 
-The technician's assistant. One instance per active inspection session, kept in an in-memory dict keyed by `session_id`. It drives a tool-calling loop against a chat model served through the Hugging Face Inference API (`HF_CHAT_MODEL`, `meta-llama/Llama-3.3-70B-Instruct` by default) with four tools:
+The technician's assistant. One instance per active inspection session, kept in an in-memory dict keyed by `session_id`. It drives a tool-calling loop against a chat model running locally on this machine (`LOCAL_CHAT_MODEL`, `Qwen/Qwen2.5-1.5B-Instruct` by default - weights from the Hugging Face Hub, see [`backend/local_llm.py`](backend/local_llm.py)) with four tools:
 
 | Tool | Purpose |
 |------|---------|
@@ -251,7 +251,9 @@ Completing a finding is **not** a lock. A photo can still be attached and a supe
 - Python
 - Flask
 - SAP HANA Cloud (`hdbcli`)
-- Hugging Face Inference API (`huggingface_hub`)
+- transformers + PyTorch (local chat model inference)
+- sentence-transformers (local embeddings)
+- faster-whisper (local speech-to-text)
 - Piper (local text-to-speech)
 - pdfplumber (manual text extraction)
 - ReportLab (PDF report generation)
@@ -266,12 +268,14 @@ Completing a finding is **not** a lock. A photo can still be attached and a supe
 
 - SAP HANA Cloud, including its native vector engine (`COSINE_SIMILARITY` / `REAL_VECTOR`) for manual semantic search
 
-## AI & Voice (all via the Hugging Face Inference API, except TTS)
+## AI & Voice (every model runs locally - weights from the Hugging Face Hub, no hosted API, no per-call cost)
 
-- Chat: `HF_CHAT_MODEL` (`meta-llama/Llama-3.3-70B-Instruct` by default, tool/function calling via HF's OpenAI-compatible router)
-- Embeddings: `HF_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5` by default, 768 dimensions)
-- Speech-to-text: `HF_STT_MODEL` (`openai/whisper-large-v3` by default)
+- Chat: `LOCAL_CHAT_MODEL` (`Qwen/Qwen2.5-1.5B-Instruct` by default, tool/function calling via its native `<tool_call>` format - see [`backend/local_llm.py`](backend/local_llm.py))
+- Embeddings: `LOCAL_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5` by default, 768 dimensions)
+- Speech-to-text: `LOCAL_STT_MODEL` (`small` by default, a faster-whisper/Whisper model size)
 - Text-to-speech: Piper, running locally with no network call
+
+> **Why local instead of a hosted API:** Hugging Face's hosted Inference Providers now require a paid balance (pre-paid credits or a PRO subscription) for every model and every provider - confirmed live against this project's own account, where every call returned `402 Payment Required`, including HF's own always-on-HF-infra models. Running the weights locally is what actually gets this app to $0 and removes the per-turn network round trip. The tradeoff is quality/speed versus a large hosted model: `Qwen2.5-1.5B-Instruct` answers in a few seconds on a CPU where a 70B hosted model would be near-instant but cost money per call. Swap in a bigger `LOCAL_CHAT_MODEL` (e.g. `Qwen/Qwen2.5-3B-Instruct` or `-7B-Instruct`) if you have the CPU/RAM/GPU to spare and want better answers at the cost of latency.
 
 ---
 
@@ -284,11 +288,12 @@ mro-ai/
 │   ├── app.py                    Flask app, routes, session store, streaming
 │   ├── agent.py                  MaintenanceAgent - the technician's assistant (writes)
 │   ├── assistant.py              SupervisorAssistant - read-only oversight chat
+│   ├── local_llm.py              Local chat completion (transformers + PyTorch, tool calling)
 │   ├── auth.py                   Login, sessions, password hashing, role decorators
 │   ├── config.py                 Loads .env - the only os.getenv() call site
 │   ├── database.py               All SAP HANA Cloud access (CRUD + semantic search)
-│   ├── embeddings.py             Text -> vector, via the Hugging Face Inference API
-│   ├── speech_to_text.py         Audio -> text, via Whisper (Hugging Face Inference API)
+│   ├── embeddings.py             Text -> vector, locally via sentence-transformers
+│   ├── speech_to_text.py         Audio -> text, locally via faster-whisper
 │   ├── text_to_speech.py         Text -> speech, via local Piper
 │   ├── photo_service.py          Validate, downscale and re-encode damage photos
 │   ├── pdf_service.py            Maintenance record -> PDF report (ReportLab)
@@ -483,12 +488,11 @@ Copy [`.env.example`](.env.example) to `.env` in the project root and fill in re
 cp .env.example .env
 ```
 
-`.env` is loaded once, in `backend/config.py`, which also fails fast at startup if any required variable (`HANA_*`, `SECRET_KEY`, `HF_TOKEN`) is missing. See `.env.example` for the full list with explanations, grouped as:
+`.env` is loaded once, in `backend/config.py`, which also fails fast at startup if any required variable (`HANA_*`, `SECRET_KEY`) is missing. See `.env.example` for the full list with explanations, grouped as:
 
 - Application (`SECRET_KEY`, `DEBUG`, `PORT`, session settings, `HTTPS_ADHOC`, `WARMUP_ON_STARTUP`)
 - SAP HANA Cloud connection (`HANA_*`, including `HANA_POOL_SIZE`)
-- Hugging Face Inference API (`HF_TOKEN`)
-- Model selection (`HF_CHAT_MODEL`, `HF_EMBEDDING_MODEL`, `HF_STT_MODEL`)
+- Local model selection (`LOCAL_CHAT_MODEL`, `LOCAL_EMBEDDING_MODEL`, `LOCAL_STT_MODEL`) and the optional `HF_TOKEN` (only needed for a higher Hub download rate limit or a gated model - every default here is ungated)
 - Embedding dimension/batching (`EMBEDDING_DIM`, `EMBEDDING_BATCH_SIZE`, `MIN_RELEVANCE_SCORE`)
 - Piper text-to-speech settings (`PIPER_*`)
 - Damage photos (`PHOTO_MAX_UPLOAD_BYTES`, `PHOTO_MAX_DIMENSION`, `PHOTO_JPEG_QUALITY`, `PHOTO_MAX_PER_RECORD`)
@@ -498,16 +502,23 @@ The photo and Azure groups are optional: without the Azure settings, "Post to SA
 
 > **Important:** Never commit your `.env` file. It's already covered by `.gitignore`.
 
-## 🔁 Hugging Face migration note
+## 🔁 Migration notes (SAP AI Core → Hugging Face hosted API → local models)
 
-This app used to get chat, embeddings and speech-to-text from SAP AI Core / Generative AI Hub (`AICORE_*`); it now gets all three from the Hugging Face Inference API (`HF_*`). Chat and speech-to-text are a drop-in swap - same tool-calling and streaming behavior either way. **Embeddings are not**: the default `HF_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5`) produces 768-dimensional vectors instead of the old `text-embedding-3-large`'s 1536, and `MANUAL_CHUNKS.EMBEDDING` is a `REAL_VECTOR` column whose width is fixed at creation.
+This app's model provider has changed twice:
 
-If you already have manuals ingested against the old 1536-wide column, semantic search will keep returning stale results (or inserts will start failing) until you:
+1. **SAP AI Core / Generative AI Hub → Hugging Face Inference API.** Chat, embeddings and speech-to-text moved from AI Core deployments to HF's hosted, OpenAI-compatible router.
+2. **Hugging Face Inference API → local models.** HF's hosted Inference Providers now require a paid balance for every model and provider - confirmed live against this project's own account, where every call returned `402 Payment Required`, including HF's own `hf-inference` models. So all three now run **locally** (weights still sourced from the Hugging Face Hub - see [`backend/local_llm.py`](backend/local_llm.py), [`backend/embeddings.py`](backend/embeddings.py), [`backend/speech_to_text.py`](backend/speech_to_text.py)), which is genuinely free and has no per-turn network call.
 
-1. Drop and recreate `MANUAL_CHUNKS` with `EMBEDDING REAL_VECTOR(768)` (via a privileged HANA connection - this app's runtime user can't run DDL).
+Chat and speech-to-text were drop-in swaps at each step - the tool-calling/streaming shape and the transcription interface didn't change for their callers. **Embeddings were not**: the current `LOCAL_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5`) produces 768-dimensional vectors, and `MANUAL_CHUNKS.EMBEDDING` is a `REAL_VECTOR` column whose width is fixed at creation.
+
+If you have manuals ingested against a different-width column (1536, from the original OpenAI-embedding setup), semantic search will keep returning stale results (or inserts will start failing) until you:
+
+1. Drop and recreate `MANUAL_CHUNKS` with `EMBEDDING REAL_VECTOR(768)` (via a privileged HANA connection, or by redeploying [`hdi-db/`](hdi-db/) if you're on an HDI container).
 2. Re-ingest everything: `python -m backend.scripts.ingest_manuals --force`.
 
 `python -m backend.embeddings` prints the model's actual output width if you want to confirm it before touching the schema, and `init_db()` logs a warning at startup if `EMBEDDING_DIM` and the column width disagree.
+
+**Local-model resource notes:** the first run of each model downloads its weights from the Hugging Face Hub (a few GB total across all three) and caches them under `~/.cache/huggingface`; every run after that loads from disk. Running all three models in one process uses several GB of RAM. `LOCAL_CHAT_MODEL` defaults to a small (1.5B parameter) instruct model specifically so it answers in a few seconds on CPU - a larger model answers better but slower; see the Technology Stack section above for how to size that tradeoff.
 
 ---
 
@@ -526,16 +537,23 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Set up your environment file (see above) - at minimum `HANA_*`, `SECRET_KEY` and `HF_TOKEN` - then create at least one account:
+`torch` is listed plain in `requirements.txt`; for a smaller, CPU-only download (no bundled CUDA runtime), install it from PyTorch's dedicated index first:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt
+```
+
+Set up your environment file (see above) - at minimum `HANA_*` and `SECRET_KEY` - then create at least one account:
 
 ```bash
 python -m backend.scripts.manage_users add \
     --username jsmith --role technician --full-name "J. Smith"
 ```
 
-Get an `HF_TOKEN` from [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (read access is enough) - it's the one credential every chat, embedding and speech-to-text call in this app needs.
+`HF_TOKEN` is optional (see the Environment Variables section above) - the first run of each model will download its weights from the Hugging Face Hub either way; a token just raises the download rate limit.
 
-The database schema (`USERS`, `MANUALS`, `MANUAL_CHUNKS`, `MAINTENANCE_RECORDS`, `CONVERSATIONS`) is assumed to already exist in your HANA schema - this app's runtime user only has DML rights and cannot create tables. If you're pointing at a fresh schema, create those tables first via a privileged connection (e.g. SAP HANA Database Explorer), sizing `MANUAL_CHUNKS.EMBEDDING` as `REAL_VECTOR(768)` to match the default `HF_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5`) - see `EMBEDDING_DIM` in `.env.example` if you swap in a different embedding model. The app verifies the tables are present at startup and gives an actionable error if not.
+The database schema (`USERS`, `MANUALS`, `MANUAL_CHUNKS`, `MAINTENANCE_RECORDS`, `CONVERSATIONS`) is assumed to already exist in your HANA schema - this app's runtime user only has DML rights and cannot create tables. If you're pointing at a fresh schema, create those tables first via a privileged connection (e.g. SAP HANA Database Explorer), sizing `MANUAL_CHUNKS.EMBEDDING` as `REAL_VECTOR(768)` to match the default `LOCAL_EMBEDDING_MODEL` (`BAAI/bge-base-en-v1.5`) - see `EMBEDDING_DIM` in `.env.example` if you swap in a different embedding model. (Or, if you're on an HDI container rather than a plain schema, see [`hdi-db/`](hdi-db/) for the equivalent HDI table definitions.) The app verifies the tables are present at startup and gives an actionable error if not.
 
 Damage photos need one more table, `RECORD_PHOTOS`, and it is optional. Run [`schema_record_photos.sql`](schema_record_photos.sql) through the same privileged connection to enable them. Until that table exists the photo feature hides itself in the UI rather than erroring, so you can skip it now and add it later — `/api/records/filters` reports whether it is available.
 
@@ -750,6 +768,6 @@ Built with:
 - Python
 - Flask
 - SAP HANA Cloud
-- Hugging Face Inference API
+- Local models from the Hugging Face Hub (transformers, sentence-transformers, faster-whisper)
 - Piper
 - ReportLab
