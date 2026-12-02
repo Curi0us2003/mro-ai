@@ -624,6 +624,13 @@ Deployment files: [`manifest.yml`](manifest.yml), [`Procfile`](Procfile), [`runt
 
 ```bash
 cf push --no-start
+python set_cf_env.py    # reads SECRET_KEY/HANA_*/HF_TOKEN from your local .env, never prints them
+cf start mro-ai
+```
+
+Or set them by hand if you'd rather not read from `.env`:
+
+```bash
 cf set-env mro-ai SECRET_KEY <value>
 cf set-env mro-ai HANA_HOST <value>
 cf set-env mro-ai HANA_PORT 443
