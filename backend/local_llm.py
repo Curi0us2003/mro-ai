@@ -171,7 +171,14 @@ def _get_model_and_tokenizer():
 
         logger.info("Loading local chat model '%s' (first call only)...", LOCAL_CHAT_MODEL)
         tokenizer = AutoTokenizer.from_pretrained(LOCAL_CHAT_MODEL)
-        model = AutoModelForCausalLM.from_pretrained(LOCAL_CHAT_MODEL, dtype=torch.float32)
+        # float32, not bf16: measured ~3.6 tok/s vs ~2.2 tok/s for bf16 on a
+        # CPU without efficient native bf16 math - the smaller dtype ends up
+        # slower here, not faster. sdpa attention is a further ~7% over the
+        # eager default, measured the same way (fixed-length generation,
+        # discarding the first warmup call's one-time JIT cost).
+        model = AutoModelForCausalLM.from_pretrained(
+            LOCAL_CHAT_MODEL, dtype=torch.float32, attn_implementation="sdpa"
+        )
         model.eval()
         _tokenizer, _model = tokenizer, model
         logger.info("Local chat model ready")

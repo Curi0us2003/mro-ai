@@ -684,6 +684,12 @@ button { font-family: inherit; }
   outline: none;
 }
 
+.text-input:disabled {
+  background: var(--color-surface-sunken);
+  color: var(--color-text-faint);
+  cursor: not-allowed;
+}
+
 .text-input--block { display: block; width: 100%; }
 
 .text-input--small { flex: none; width: 220px; }
@@ -1468,9 +1474,12 @@ button { font-family: inherit; }
 .composer__input { min-width: 0; }
 
 .mic-btn {
+  /* 60px rather than the old 46px - this is the single most-tapped
+     control in the app, often by a gloved hand, so it needs real room
+     above the ~48px minimum touch-target guideline. */
   position: relative;
-  width: 46px;
-  height: 46px;
+  width: 60px;
+  height: 60px;
   flex: 0 0 auto;
   border-radius: 50%;
   border: none;
@@ -1488,7 +1497,7 @@ button { font-family: inherit; }
 .mic-btn:active:not(:disabled) { transform: scale(0.95); }
 .mic-btn:disabled { cursor: not-allowed; }
 
-.mic-btn__icon { width: 21px; height: 21px; position: relative; z-index: 1; }
+.mic-btn__icon { width: 27px; height: 27px; position: relative; z-index: 1; }
 
 .mic-btn__ring {
   position: absolute;
@@ -1621,7 +1630,28 @@ button { font-family: inherit; }
   max-height: 100%;
   border-radius: var(--radius-sm);
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+  cursor: default;
 }
+
+.photo-viewer__close {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font-size: 16px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.photo-viewer__close:hover { background: rgba(255, 255, 255, 0.22); }
+.photo-viewer__close:focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
 
 .photo-viewer__caption {
   position: absolute;

@@ -259,8 +259,11 @@ LOCAL_CHAT_MODEL = os.getenv("LOCAL_CHAT_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
 # Upper bound on a single reply's length. The system prompt already
 # asks for short, spoken-style replies (see backend/agent.py), so this
 # is a safety cap, not a target - raising it mostly costs CPU time on
-# runs that hit it.
-LOCAL_CHAT_MAX_NEW_TOKENS = int(os.getenv("LOCAL_CHAT_MAX_NEW_TOKENS", "512"))
+# runs that hit it. At the ~3.6 tok/s this model manages on a typical
+# CPU, the old default of 512 bounded a worst-case runaway reply at
+# nearly 2.5 minutes; 220 keeps that ceiling closer to a minute while
+# still comfortably covering a normal reply or a tool-call's JSON.
+LOCAL_CHAT_MAX_NEW_TOKENS = int(os.getenv("LOCAL_CHAT_MAX_NEW_TOKENS", "220"))
 
 # A sentence-transformers-compatible embedding model, run locally via
 # the sentence-transformers library (backend/embeddings.py).

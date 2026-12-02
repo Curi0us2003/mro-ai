@@ -136,6 +136,7 @@
     voiceStatus: document.getElementById("voice-status"),
     formTextFallback: document.getElementById("form-text-fallback"),
     inputTextMessage: document.getElementById("input-text-message"),
+    btnSend: document.getElementById("btn-send"),
     transcript: document.getElementById("transcript"),
     btnJumpLatest: document.getElementById("btn-jump-latest"),
     replyAudio: document.getElementById("reply-audio"),
@@ -1051,7 +1052,7 @@
     event.preventDefault();
 
     const text = els.inputTextMessage.value.trim();
-    if (!text || !state.sessionId || state.isBusy) return;
+    if (!text || !state.sessionId || state.isBusy || state.isRecording) return;
 
     els.inputTextMessage.value = "";
     appendTurn("technician", text);
@@ -1128,6 +1129,7 @@
         state.isRecording = false;
         els.micBtn.classList.remove("is-recording");
         els.micBtn.setAttribute("aria-label", "Start recording");
+        updateComposerLock();
 
         const blob = new Blob(state.audioChunks, { type: "audio/webm" });
         if (blob.size > 0) sendVoice(blob);
@@ -1138,6 +1140,10 @@
       els.micBtn.classList.add("is-recording");
       els.micBtn.setAttribute("aria-label", "Stop recording");
       setVoiceStatus("Listening — tap again when you're done", "listening");
+      // Typing a finding while one is also being spoken would fire two
+      // overlapping turns against the same session - whichever's "done"
+      // event lands last would silently overwrite the other's fields.
+      updateComposerLock();
     } catch (_err) {
       setVoiceStatus("Microphone access was blocked — type instead");
     }
@@ -1151,10 +1157,42 @@
     els.voiceStatus.classList.toggle("is-working", tone === "working");
   }
 
+  /** Text composer is unavailable whenever voice is busy or recording - see toggleRecording(). */
+  function updateComposerLock() {
+    const locked = state.isBusy || state.isRecording;
+    els.inputTextMessage.disabled = locked;
+    els.btnSend.disabled = locked;
+  }
+
+  // While a reply is generating, local models can take tens of seconds -
+  // long enough that a technician may otherwise assume the app has
+  // frozen. This escalates the status copy the longer a turn runs,
+  // rather than leaving a single static "Thinking…" the whole time.
+  let busyEscalationTimers = [];
+
+  function clearBusyEscalation() {
+    busyEscalationTimers.forEach((id) => clearTimeout(id));
+    busyEscalationTimers = [];
+  }
+
+  function scheduleBusyEscalation() {
+    clearBusyEscalation();
+    busyEscalationTimers.push(
+      setTimeout(() => setVoiceStatus("Still thinking…", "working"), 8000),
+      setTimeout(() => setVoiceStatus("Taking longer than usual…", "working"), 20000)
+    );
+  }
+
   function setBusy(busy, status) {
     state.isBusy = busy;
     els.micBtn.classList.toggle("is-busy", busy);
     els.micBtn.disabled = busy;
+    updateComposerLock();
+    if (busy) {
+      scheduleBusyEscalation();
+    } else {
+      clearBusyEscalation();
+    }
     if (status) setVoiceStatus(status, busy ? "working" : undefined);
   }
 
@@ -1370,6 +1408,10 @@
     if (!state.sessionId || !state.recordId || !files.length) return;
 
     els.photoError.textContent = "";
+    // Collected rather than overwritten - a batch of several picked files
+    // can fail for different reasons, and showing only the last one would
+    // hide the rest without a trace.
+    const errors = [];
 
     for (const file of files) {
       const tile = addUploadingTile();
@@ -1383,10 +1425,16 @@
         });
         state.photos.push(data.photo);
       } catch (err) {
-        els.photoError.textContent = err.message;
+        errors.push(err.message);
       } finally {
         tile.remove();
       }
+    }
+
+    if (errors.length === 1) {
+      els.photoError.textContent = errors[0];
+    } else if (errors.length > 1) {
+      els.photoError.textContent = `${errors.length} photos failed: ${errors.join(" / ")}`;
     }
 
     refreshPhotoCard();
@@ -2173,6 +2221,39 @@
   // want a second look at the level the assistant picked.
   // ------------------------------------------------------------
 
+  const FOCUSABLE_SELECTOR =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  /**
+   * Keeps Tab/Shift+Tab cycling inside `container` instead of escaping into
+   * the page behind a modal, and gives back a teardown function that also
+   * returns focus to whatever triggered the modal - without this, a
+   * keyboard/screen-reader user loses their place every time one closes.
+   */
+  function trapFocus(container, triggerEl) {
+    function handleTab(event) {
+      if (event.key !== "Tab") return;
+      const focusable = Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null
+      );
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    document.addEventListener("keydown", handleTab);
+    return () => {
+      document.removeEventListener("keydown", handleTab);
+      if (triggerEl && typeof triggerEl.focus === "function") triggerEl.focus();
+    };
+  }
+
   function openSeverityDialog(record, onError) {
     const current = record.SEVERITY || "";
     const levels = state.severityLevels.slice();
@@ -2217,10 +2298,12 @@
       </div>`;
 
     const errorEl = overlay.querySelector('[data-role="severity-error"]');
+    const trigger = document.activeElement;
 
     const close = () => {
       overlay.remove();
       document.removeEventListener("keydown", onKey);
+      releaseFocusTrap();
     };
     const onKey = (event) => {
       if (event.key === "Escape") close();
@@ -2231,6 +2314,7 @@
     overlay.querySelector(".modal__card").addEventListener("click", (e) => e.stopPropagation());
     overlay.querySelector('[data-action="cancel"]').addEventListener("click", close);
     document.addEventListener("keydown", onKey);
+    const releaseFocusTrap = trapFocus(overlay, trigger);
 
     overlay.querySelectorAll("[data-level]").forEach((choice) => {
       choice.addEventListener("click", async () => {
@@ -2270,22 +2354,37 @@
   function openPhotoViewer(url, caption) {
     const overlay = document.createElement("div");
     overlay.className = "photo-viewer";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", caption || "Damage photo");
     overlay.innerHTML = `
+      <button type="button" class="photo-viewer__close" aria-label="Close photo">✕</button>
       <img src="${escapeHtml(url)}" alt="${escapeHtml(caption || "Damage photo")}">
       ${caption ? `<p class="photo-viewer__caption">${escapeHtml(caption)}</p>` : ""}
     `;
 
+    const trigger = document.activeElement;
+    const closeBtn = overlay.querySelector(".photo-viewer__close");
+
     const close = () => {
       overlay.remove();
       document.removeEventListener("keydown", onKey);
+      releaseFocusTrap();
     };
     const onKey = (event) => {
       if (event.key === "Escape") close();
     };
 
-    overlay.addEventListener("click", close);
+    overlay.addEventListener("click", (event) => {
+      // The image/caption/close button handle their own clicks; anything
+      // else inside the overlay is the backdrop.
+      if (event.target === overlay) close();
+    });
+    closeBtn.addEventListener("click", close);
     document.addEventListener("keydown", onKey);
     document.body.appendChild(overlay);
+    const releaseFocusTrap = trapFocus(overlay, trigger);
+    closeBtn.focus();
   }
 
   // ------------------------------------------------------------

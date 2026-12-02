@@ -210,6 +210,12 @@ def _get_model():
     noticeably faster than the default float32 with only a small
     accuracy cost, which matters more here than raw transcription
     fidelity (see LOCAL_STT_MODEL's sizing tradeoff in backend/config.py).
+
+    cpu_threads is capped at 8 rather than left at its "use every core"
+    default: measured on an 8/14-core machine, 8 threads transcribed a
+    4s clip faster than both the default (0, ~7.2s) and the full core
+    count (14, ~6.4s) at ~6.1s - more threads than that adds scheduling
+    overhead without more real work to split.
     """
     global _model
     if _model is not None:
@@ -219,10 +225,17 @@ def _get_model():
         if _model is not None:
             return _model
 
+        import os
+
         from faster_whisper import WhisperModel
 
         logger.info("Loading local speech-to-text model '%s' (first call only)...", LOCAL_STT_MODEL)
-        _model = WhisperModel(LOCAL_STT_MODEL, device="cpu", compute_type="int8")
+        _model = WhisperModel(
+            LOCAL_STT_MODEL,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=min(os.cpu_count() or 4, 8),
+        )
         logger.info("Local speech-to-text model ready")
 
     return _model
