@@ -223,6 +223,14 @@ TECHNICIAN_REQUIRED_FIELDS = ["aircraft_reg", "finding", "component", "location"
 # action stays optional even at completion.
 SUPERVISOR_REQUIRED_FIELDS = TECHNICIAN_REQUIRED_FIELDS + ["severity"]
 
+# The record fields the extraction safety net (see
+# MaintenanceAgent._extract_record_updates) looks for. "technician" is
+# deliberately excluded - it is never spoken, _tool_create_or_update_record
+# already fills it from self.technician.
+EXTRACTION_FIELDS = [
+    "aircraft_reg", "component", "finding", "severity", "location", "recommended_action",
+]
+
 
 def missing_fields(record: Optional[dict], required: list[str]) -> list[str]:
     """Which of `required` (lowercase field names) are unfilled on `record`."""
@@ -345,10 +353,17 @@ TOOLS = [
 # Inference Providers now require a paid balance for every model).
 # ==========================================================
 
-def _chat_completion(messages: list[dict], tools: Optional[list] = None, temperature: float = 0.2):
+def _chat_completion(
+    messages: list[dict],
+    tools: Optional[list] = None,
+    temperature: float = 0.2,
+    max_new_tokens: Optional[int] = None,
+):
     from backend.local_llm import chat_completion
 
-    return chat_completion(messages, tools=tools, temperature=temperature)
+    return chat_completion(
+        messages, tools=tools, temperature=temperature, max_new_tokens=max_new_tokens
+    )
 
 
 def _chat_completion_stream(messages: list[dict], tools: Optional[list] = None, temperature: float = 0.2):
@@ -429,6 +444,12 @@ class MaintenanceAgent:
     transcribed technician utterance.
     """
 
+    # Keep the history bounded: an inspection can run many back-and-forth
+    # turns, and every turn resends the whole thing to the model - without
+    # a cap, both the prompt and its memory footprint grow for the life of
+    # the session. Mirrors backend.assistant.SupervisorAssistant.
+    MAX_HISTORY_MESSAGES = 60
+
     def __init__(
         self,
         technician: Optional[str] = None,
@@ -454,6 +475,8 @@ class MaintenanceAgent:
                     ),
                 }
             )
+
+        self._preamble_length = len(self.messages)
 
         if record_id:
             self._restore_history(record_id)
@@ -549,6 +572,26 @@ class MaintenanceAgent:
 
         return " ".join(parts)
 
+    def _trim_history(self) -> None:
+        """
+        Drop the oldest turns once the history grows past the cap, always
+        keeping the system preamble. A tool result must never outlive the
+        assistant message whose tool_calls it answers, so the cut point is
+        advanced to the next user message - see
+        backend.assistant.SupervisorAssistant._trim_history, which this
+        mirrors exactly.
+        """
+        overflow = len(self.messages) - self._preamble_length - self.MAX_HISTORY_MESSAGES
+        if overflow <= 0:
+            return
+
+        cut = self._preamble_length + overflow
+        while cut < len(self.messages) and self.messages[cut].get("role") != "user":
+            cut += 1
+
+        if cut < len(self.messages):
+            del self.messages[self._preamble_length:cut]
+
     # ------------------------------------------------------
     # Public API
     # ------------------------------------------------------
@@ -574,6 +617,8 @@ class MaintenanceAgent:
             if not message.tool_calls:
                 reply = message.content or ""
                 self.messages.append({"role": "assistant", "content": reply})
+                self._apply_extracted_updates(technician_utterance)
+                self._trim_history()
                 _log_message_async("technician", technician_utterance, self.record_id)
                 _log_message_async("assistant", reply, self.record_id)
                 return reply
@@ -616,6 +661,8 @@ class MaintenanceAgent:
             "I've saved what you've told me so far - could you repeat or "
             "clarify your last point?"
         )
+        self._apply_extracted_updates(technician_utterance)
+        self._trim_history()
         insert_conversation_message("technician", technician_utterance, self.record_id)
         insert_conversation_message("assistant", fallback, self.record_id)
         return fallback
@@ -719,8 +766,10 @@ class MaintenanceAgent:
             reply = "".join(content_parts)
             self.messages.append({"role": "assistant", "content": reply})
             if technician_utterance is not None:
+                self._apply_extracted_updates(technician_utterance)
                 _log_message_async("technician", technician_utterance, self.record_id)
             _log_message_async("assistant", reply, self.record_id)
+            self._trim_history()
             yield {"type": "done", "reply": reply}
             return
 
@@ -730,8 +779,10 @@ class MaintenanceAgent:
             "clarify your last point?"
         )
         if technician_utterance is not None:
+            self._apply_extracted_updates(technician_utterance)
             insert_conversation_message("technician", technician_utterance, self.record_id)
         insert_conversation_message("assistant", fallback, self.record_id)
+        self._trim_history()
         yield {"type": "done", "reply": fallback}
 
     @staticmethod
@@ -825,6 +876,129 @@ class MaintenanceAgent:
                 len(list_record_photos(self.record_id)) if record_photos_available() else 0
             )
         return result
+
+    def _apply_extracted_updates(self, technician_utterance: str) -> None:
+        """
+        Deterministic safety net behind create_or_update_maintenance_record.
+
+        Measured in production: the model can hold a perfectly good
+        conversation (acknowledging a severity, asking the next question)
+        while never actually choosing to call the save tool - it has to
+        decide *both* "should I act now" and "what are the values" in one
+        open-ended turn, and at this model size the first half is the part
+        that's unreliable (see backend/local_llm.py's docstring on the
+        tool-calling capability ceiling). This runs unconditionally after
+        every turn, regardless of what the model's own reply did or didn't
+        call, and asks a much narrower question instead: did this one
+        sentence state any of the six record fields. That is the part
+        small models are good at, so nothing captured is ever lost to the
+        model simply not getting around to saving it.
+        """
+        try:
+            updates = self._extract_record_updates(technician_utterance)
+        except Exception:  # noqa: BLE001 - never let the safety net break a turn
+            logger.exception("Record-field extraction failed")
+            return
+
+        if not updates:
+            return
+
+        try:
+            self._tool_create_or_update_record(updates)
+        except Exception:  # noqa: BLE001 - a transient DB blip retries next turn
+            logger.exception("Could not apply extracted record updates")
+
+    def _extract_record_updates(self, technician_utterance: str) -> dict:
+        """
+        Ask the model, as a standalone focused task, which record fields (if
+        any) this one utterance newly states - not whether to act on it, just
+        what's in it. Returns {} (never raises past its own try/except) when
+        nothing relevant was said.
+        """
+        record = get_maintenance_record(self.record_id) if self.record_id else None
+        captured = {
+            field: record.get(field.upper())
+            for field in EXTRACTION_FIELDS
+            if record and record.get(field.upper())
+        }
+
+        # A bare "VT-ABC" or "critical" only makes sense attached to whatever
+        # the assistant just asked - without it the extractor is guessing at
+        # a fragment instead of reading an answer.
+        previous_question = next(
+            (m["content"] for m in reversed(self.messages[:-1])
+             if m.get("role") == "assistant" and m.get("content")),
+            None,
+        )
+
+        prompt_parts = [
+            "Extract maintenance-finding details from one technician utterance. "
+            "Only these fields matter: aircraft_reg, component, finding, severity, "
+            "location, recommended_action.",
+            "severity is how serious the finding is - one of exactly Minor, "
+            "Moderate, Major, Critical, AOG - never an action. recommended_action "
+            "is what should be DONE about it (repair, replace, inspect, monitor) - "
+            "never a severity word. Keep the two apart even when they're mentioned "
+            "in the same sentence.",
+            "Only set severity when the utterance genuinely implies a level: "
+            "'hairline', 'surface', 'keep an eye on it' -> Minor; 'worn but "
+            "serviceable', 'wants doing at the next check' -> Moderate; 'needs "
+            "fixing before it flies again' -> Major; 'deep crack', 'structural', "
+            "'don't sign it off' -> Critical; 'grounded', 'aircraft on ground', "
+            "'unairworthy' -> AOG. A bare description of a defect with none of "
+            "that language (e.g. just naming what was found, with no sense of how "
+            "bad it is) does NOT imply a level - omit severity rather than "
+            "guessing one.",
+            f"Already captured: {json.dumps(captured) if captured else 'nothing yet'}.",
+        ]
+        if previous_question:
+            prompt_parts.append(f'The assistant had just asked: "{previous_question}"')
+        prompt_parts.append(f'Technician said: "{technician_utterance}"')
+        prompt_parts.append(
+            "Reply with ONLY a JSON object containing whichever of those six fields "
+            "this utterance newly states or corrects - omit any field it doesn't "
+            "mention, even if already captured. Reply with {} if nothing relevant was "
+            "said. No prose, no markdown fences, just the JSON object."
+        )
+
+        try:
+            response = _chat_completion(
+                [{"role": "user", "content": "\n".join(prompt_parts)}],
+                tools=None,
+                temperature=0.0,
+                max_new_tokens=160,
+            )
+            raw = (response.choices[0].message.content or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Record-field extraction call failed: %s", exc)
+            return {}
+
+        start, end = raw.find("{"), raw.rfind("}")
+        if start == -1 or end == -1 or end < start:
+            return {}
+
+        try:
+            parsed = json.loads(raw[start:end + 1])
+        except json.JSONDecodeError:
+            logger.warning("Record-field extraction returned unparseable JSON: %r", raw)
+            return {}
+
+        if not isinstance(parsed, dict):
+            return {}
+
+        updates = {
+            field: value.strip()
+            for field, value in parsed.items()
+            if field in EXTRACTION_FIELDS and isinstance(value, str) and value.strip()
+        }
+
+        if updates.get("severity") and updates["severity"] not in SEVERITY_LEVELS:
+            # The model occasionally invents a label outside the enum - drop
+            # it rather than saving something the UI's severity dropdown
+            # doesn't recognise.
+            updates.pop("severity")
+
+        return updates
 
     def _tool_get_current_record(self) -> dict:
         if not self.record_id:
