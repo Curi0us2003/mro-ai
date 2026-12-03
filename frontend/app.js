@@ -1048,6 +1048,64 @@
     }
   }
 
+  // ------------------------------------------------------------
+  // Session-loss recovery
+  // --------------------------------------------------------
+  // The server keeps sessions in memory (see backend/app.py SESSIONS),
+  // so a worker respawn (an OOM-killed gunicorn worker, or Cloud Foundry
+  // evacuating the cell for maintenance - both observed in production)
+  // wipes every in-flight session without warning. The finding itself is
+  // safe either way - it's a row in HANA, not in that dict - but the
+  // technician's session_id now points at nothing, and every request
+  // comes back "Unknown session_id" until they notice and reload the
+  // page by hand. This detects that one specific failure and silently
+  // reconnects (resuming the same open finding, if there is one) instead
+  // of leaving them stuck mid-conversation with a cryptic error.
+  // ------------------------------------------------------------
+
+  function isUnknownSessionError(err) {
+    return err instanceof ApiError && err.status === 404 && /Unknown session_id/i.test(err.message);
+  }
+
+  async function recoverLostSession() {
+    try {
+      const data = await postJson(
+        API.createSession(),
+        state.recordId ? { record_id: state.recordId } : undefined
+      );
+      state.sessionId = data.session_id;
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  function appendSystemNote(text) {
+    const note = document.createElement("p");
+    note.className = "transcript-divider";
+    note.textContent = text;
+    els.transcript.appendChild(note);
+    keepPinned();
+  }
+
+  /**
+   * Run `sendOnce` (which must read state.sessionId itself, not capture it,
+   * so a retry picks up the reconnected id). On an "Unknown session_id"
+   * failure, reconnect and try exactly once more before giving up - never
+   * loops, so a session that is genuinely unrecoverable still surfaces the
+   * normal error bubble rather than retrying forever.
+   */
+  async function withSessionRecovery(sendOnce) {
+    try {
+      await sendOnce();
+    } catch (err) {
+      if (!isUnknownSessionError(err) || !(await recoverLostSession())) throw err;
+      appendSystemNote("Reconnected after a brief interruption — resending your message…");
+      showTyping();
+      await sendOnce();
+    }
+  }
+
   async function sendText(event) {
     event.preventDefault();
 
@@ -1060,11 +1118,13 @@
     showTyping();
 
     try {
-      await streamAgentReply(API.sendMessageStream(state.sessionId), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
+      await withSessionRecovery(() =>
+        streamAgentReply(API.sendMessageStream(state.sessionId), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text }),
+        })
+      );
     } catch (err) {
       appendTurn("error", `Couldn't send that: ${err.message}`);
     } finally {
@@ -1075,9 +1135,6 @@
   async function sendVoice(blob) {
     if (!state.sessionId) return;
 
-    const form = new FormData();
-    form.append("audio", blob, "recording.webm");
-
     setBusy(true, "Transcribing…");
     showTyping();
 
@@ -1085,10 +1142,16 @@
       // The technician's own turn is appended from the "transcript"
       // event in the stream, not here - it's not known until the
       // recording has actually been transcribed server-side.
-      await streamAgentReply(API.sendVoiceStream(state.sessionId), {
-        method: "POST",
-        body: form,
-      });
+      await withSessionRecovery(() =>
+        streamAgentReply(API.sendVoiceStream(state.sessionId), {
+          method: "POST",
+          body: (() => {
+            const form = new FormData();
+            form.append("audio", blob, "recording.webm");
+            return form;
+          })(),
+        })
+      );
     } catch (err) {
       appendTurn("error", `Couldn't process that recording: ${err.message}`);
     } finally {
