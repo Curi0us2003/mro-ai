@@ -64,6 +64,16 @@ logger.setLevel(LOG_LEVEL)
 
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
+# Serialises every call into model.generate(). This is a single CPU box with
+# one shared model instance - two concurrent generations do not run any
+# faster (they fight over the same cores) and each one's activation/KV-cache
+# memory is additive, which is exactly what pushed a live Cloud Foundry
+# instance to ~7.2GB of its 8GB limit at idle and crashed the gunicorn
+# worker under real traffic (see the dtype note in _get_model_and_tokenizer
+# below). Serialising removes that multiplication at essentially no cost,
+# since there was no real parallelism to lose.
+_generate_lock = threading.Lock()
+
 
 # ==========================================================
 # Response shims
@@ -176,6 +186,23 @@ def _get_model_and_tokenizer():
         # slower here, not faster. sdpa attention is a further ~7% over the
         # eager default, measured the same way (fixed-length generation,
         # discarding the first warmup call's one-time JIT cost).
+        #
+        # bf16 and int8 dynamic quantization were both tried as a fix for a
+        # real production memory problem (see the Cloud Foundry memory
+        # allocation note in manifest.yml) and both rejected: bf16 measures
+        # fine on a short, system-prompt-free benchmark prompt, but against
+        # the agent's real prompt (full system prompt + tool schema, a few
+        # hundred tokens of prefill reprocessed on every single turn) it took
+        # 7-8 minutes per turn on this CPU - apparently no fast CPU GEMM path
+        # for bf16 at this prompt length, vs float32's MKL-accelerated one.
+        # int8 dynamic quantization was fast but produced incoherent,
+        # off-topic replies once the real system prompt and tools were
+        # involved (likely from quantizing the precision-sensitive LM head
+        # along with everything else). float32 is the only configuration
+        # that has been verified end-to-end, both for speed and for
+        # correctness, against the agent's actual conversation shape - the
+        # memory problem is handled by giving the container more headroom
+        # instead of changing the model's precision.
         model = AutoModelForCausalLM.from_pretrained(
             LOCAL_CHAT_MODEL, dtype=torch.float32, attn_implementation="sdpa"
         )
@@ -200,6 +227,7 @@ def chat_completion(
     messages: list[dict],
     tools: Optional[list] = None,
     temperature: float = 0.2,
+    max_new_tokens: Optional[int] = None,
 ) -> _ChatCompletion:
     model, tokenizer = _get_model_and_tokenizer()
     import torch
@@ -209,10 +237,10 @@ def chat_completion(
     )
     inputs = tokenizer(prompt, return_tensors="pt")
 
-    with torch.no_grad():
+    with _generate_lock, torch.no_grad():
         output = model.generate(
             **inputs,
-            max_new_tokens=LOCAL_CHAT_MAX_NEW_TOKENS,
+            max_new_tokens=max_new_tokens or LOCAL_CHAT_MAX_NEW_TOKENS,
             do_sample=temperature > 0,
             temperature=max(temperature, 0.01),
             pad_token_id=tokenizer.eos_token_id,
@@ -253,40 +281,46 @@ def chat_completion_stream(
         pad_token_id=tokenizer.eos_token_id,
         streamer=streamer,
     )
-    thread = threading.Thread(target=model.generate, kwargs=generation_kwargs, daemon=True)
-    thread.start()
 
-    buffer = ""
-    emitted_len = 0
-    in_tool_call = False
+    # Held for the whole generation, not just while starting it: the lock's
+    # entire point is to keep a second generate() call from overlapping this
+    # one in memory, and the background thread below is still running (and
+    # still allocating) for as long as this generator is being iterated.
+    with _generate_lock:
+        thread = threading.Thread(target=model.generate, kwargs=generation_kwargs, daemon=True)
+        thread.start()
 
-    for piece in streamer:
-        buffer += piece
-        if in_tool_call:
-            continue
+        buffer = ""
+        emitted_len = 0
+        in_tool_call = False
 
-        tag_pos = buffer.find("<tool_call>")
-        if tag_pos == -1:
-            new_text = buffer[emitted_len:]
-            if new_text:
-                yield _ChatCompletion(choices=[_Choice(delta=_Delta(content=new_text))])
+        for piece in streamer:
+            buffer += piece
+            if in_tool_call:
+                continue
+
+            tag_pos = buffer.find("<tool_call>")
+            if tag_pos == -1:
+                new_text = buffer[emitted_len:]
+                if new_text:
+                    yield _ChatCompletion(choices=[_Choice(delta=_Delta(content=new_text))])
+                    emitted_len = len(buffer)
+            else:
+                new_text = buffer[emitted_len:tag_pos]
+                if new_text.strip():
+                    yield _ChatCompletion(choices=[_Choice(delta=_Delta(content=new_text))])
                 emitted_len = len(buffer)
-        else:
-            new_text = buffer[emitted_len:tag_pos]
-            if new_text.strip():
-                yield _ChatCompletion(choices=[_Choice(delta=_Delta(content=new_text))])
-            emitted_len = len(buffer)
-            in_tool_call = True
+                in_tool_call = True
 
-    thread.join()
+        thread.join()
 
-    _, tool_calls = _parse_tool_calls(buffer)
-    if tool_calls:
-        deltas = [
-            _ToolCallDelta(index=i, id=tc.id, function=tc.function)
-            for i, tc in enumerate(tool_calls)
-        ]
-        yield _ChatCompletion(choices=[_Choice(delta=_Delta(tool_calls=deltas))])
+        _, tool_calls = _parse_tool_calls(buffer)
+        if tool_calls:
+            deltas = [
+                _ToolCallDelta(index=i, id=tc.id, function=tc.function)
+                for i, tc in enumerate(tool_calls)
+            ]
+            yield _ChatCompletion(choices=[_Choice(delta=_Delta(tool_calls=deltas))])
 
 
 if __name__ == "__main__":
