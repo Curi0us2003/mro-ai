@@ -13,18 +13,26 @@
 # would allow more than one instance.
 applications:
   - name: mro-ai
-    # 12G, not 8G: `cf app mro-ai` showed 7.2GB/8GB used at idle (three
-    # local models plus the Flask/gunicorn/HANA-client runtime) - under 1GB
-    # of real headroom, which was getting OOM-killed under live request
-    # traffic. That silently restarted the single gunicorn worker mid-
-    # session, wiping the in-memory SESSIONS dict ("Unknown session_id")
-    # and 502ing whatever request was in flight (see the README's known-
-    # issues note). bf16/int8 precision changes to shrink the chat model
-    # itself were tried and rejected (see backend/local_llm.py) - both
-    # broke either speed or correctness on this CPU. The org quota allows
-    # up to 16G per instance, so this is a pure headroom increase with no
-    # model/code tradeoff.
-    memory: 12G
+    # 16G - the org quota's per-instance ceiling - not 8G. `cf app mro-ai`
+    # showed 7.2GB/8GB used at idle (three local models plus the Flask/
+    # gunicorn/HANA-client runtime) - under 1GB of real headroom, which was
+    # getting OOM-killed under live request traffic. That silently
+    # restarted the single gunicorn worker mid-session, wiping the
+    # in-memory SESSIONS dict ("Unknown session_id") and 502ing whatever
+    # request was in flight (see the README's known-issues note). bf16/int8
+    # precision changes to shrink the chat model itself were tried and
+    # rejected (see backend/local_llm.py) - both broke either speed or
+    # correctness on this CPU.
+    #
+    # A first redeploy at 12G measured idle usage at 10.1GB, not the
+    # expected ~7.2GB - requirements.txt pins no exact versions for
+    # torch/transformers/huggingface_hub, so a later `pip install` can
+    # legitimately resolve newer, heavier releases than the ones first
+    # measured. Given that baseline has already moved once without any
+    # code change here, going to the full 16G ceiling (not just enough to
+    # cover today's 10.1GB reading) is deliberate: a thinner margin has
+    # already proven not to hold.
+    memory: 16G
     disk_quota: 10240M
     instances: 1
     stack: cflinuxfs4
