@@ -24,14 +24,15 @@ applications:
     # rejected (see backend/local_llm.py) - both broke either speed or
     # correctness on this CPU.
     #
-    # A first redeploy at 12G measured idle usage at 10.1GB, not the
-    # expected ~7.2GB - requirements.txt pins no exact versions for
-    # torch/transformers/huggingface_hub, so a later `pip install` can
-    # legitimately resolve newer, heavier releases than the ones first
-    # measured. Given that baseline has already moved once without any
-    # code change here, going to the full 16G ceiling (not just enough to
-    # cover today's 10.1GB reading) is deliberate: a thinner margin has
-    # already proven not to hold.
+    # Settled idle usage after warmup is ~7.3GB, consistent with the
+    # original reading (an intermediate 12G redeploy briefly read 10.1GB,
+    # but that was `cf app`'s status snapshot catching the instance mid-
+    # warmup CPU activity, not a real baseline shift - the reading settles
+    # back to ~7.3GB within seconds once CPU drops to idle). 16G, not a
+    # value closer to that ~7.3GB baseline, is deliberate: this status
+    # command has already shown itself to be noisy enough that a thin
+    # margin isn't worth re-litigating every redeploy, and the org quota
+    # allows it at no cost in code or speed.
     memory: 16G
     disk_quota: 10240M
     instances: 1
